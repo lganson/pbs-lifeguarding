@@ -1,0 +1,279 @@
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+
+from sqlmodel import Session, delete, select
+
+from pbs_lifeguarding.models import (
+    CanonicalEvent,
+    ClickMarker,
+    ExpertSession,
+    Track,
+    TrackKeyframe,
+    Video,
+)
+from pbs_lifeguarding.providers.grounding import GroundingProvider
+from pbs_lifeguarding.providers.tracking import (
+    TrackingProvider,
+    TrackSeedPoint,
+)
+
+
+class TrackNotFoundError(LookupError):
+    """Raised when a Track cannot be found."""
+
+
+class VideoTrackMissingError(LookupError):
+    """Raised when the target Video cannot be found."""
+
+
+def resolve_hybrid_seed(
+    db: Session,
+    *,
+    video: Video,
+    event: CanonicalEvent | None,
+    grounding_provider: GroundingProvider,
+    manual_seed: tuple[float, float, float, float, int] | None = None,
+) -> tuple[str, tuple[float, float, float, float], int]:
+    """Resolve seed box and anchor frame: manual > expert_clicks > vlm_proposal."""
+    max_frame = max(0, video.frame_count - 1)
+    fps = max(1.0, video.fps)
+
+    if manual_seed is not None:
+        mx, my, mw, mh, m_frame = manual_seed
+        return "manual", (mx, my, mw, mh), max(0, min(max_frame, m_frame))
+
+    assert video.id is not None
+    # Check expert ClickMarkers near the event window (or anywhere on the video)
+    sessions = list(db.exec(select(ExpertSession).where(ExpertSession.video_id == video.id)).all())
+    session_ids = [s.id for s in sessions if s.id is not None]
+    clicks: list[ClickMarker] = []
+    if session_ids:
+        all_clicks = list(
+            db.exec(
+                select(ClickMarker).where(ClickMarker.session_id.in_(session_ids))  # type: ignore[attr-defined]
+            ).all()
+        )
+        if event is not None:
+            clicks = [
+                c
+                for c in all_clicks
+                if (event.start_time_s - 2.0) <= c.video_time_s <= (event.end_time_s + 2.0)
+            ]
+        else:
+            clicks = all_clicks
+
+    if clicks:
+        avg_x = sum(c.x_norm for c in clicks) / len(clicks)
+        avg_y = sum(c.y_norm for c in clicks) / len(clicks)
+        avg_t = sum(c.video_time_s for c in clicks) / len(clicks)
+        anchor_frame = max(0, min(max_frame, int(round(avg_t * fps))))
+        w_norm, h_norm = 0.12, 0.18
+        x_norm = max(0.0, min(1.0 - w_norm, avg_x - w_norm / 2.0))
+        y_norm = max(0.0, min(1.0 - h_norm, avg_y - h_norm / 2.0))
+        return "expert_clicks", (round(x_norm, 4), round(y_norm, 4), w_norm, h_norm), anchor_frame
+
+    anchor_t = event.start_time_s if event is not None else (video.duration_s / 2.0)
+    anchor_frame = max(0, min(max_frame, int(round(anchor_t * fps))))
+    prompt = event.canonical_label if event is not None else "person in pool"
+    media_path = Path(video.processed_path or video.raw_path)
+    box = grounding_provider.propose_box(media_path, frame_idx=anchor_frame, text_prompt=prompt)
+    return "vlm_proposal", (box.x_norm, box.y_norm, box.w_norm, box.h_norm), anchor_frame
+
+
+def create_track_for_event(
+    db: Session,
+    *,
+    video_id: int,
+    grounding_provider: GroundingProvider,
+    tracking_provider: TrackingProvider,
+    event_id: int | None = None,
+    label: str | None = None,
+    manual_seed: tuple[float, float, float, float, int] | None = None,
+    full_video: bool = True,
+    lead_in_s: float = 5.0,
+    lead_out_s: float = 5.0,
+    sample_fps: float = 10.0,
+) -> tuple[Track, list[TrackKeyframe]]:
+    """Seed and bi-directionally track an object across full video or event window."""
+    video = db.get(Video, video_id)
+    if video is None:
+        raise VideoTrackMissingError(f"Video {video_id} not found")
+
+    event = db.get(CanonicalEvent, event_id) if event_id is not None else None
+    seed_source, anchor_box, anchor_frame = resolve_hybrid_seed(
+        db,
+        video=video,
+        event=event,
+        grounding_provider=grounding_provider,
+        manual_seed=manual_seed,
+    )
+
+    max_frame = max(0, video.frame_count - 1)
+    fps = max(1.0, video.fps)
+    if full_video or event is None:
+        start_frame, end_frame = 0, max_frame
+    else:
+        start_frame = max(0, int(round(max(0.0, event.start_time_s - lead_in_s) * fps)))
+        end_frame = min(max_frame, int(round((event.end_time_s + lead_out_s) * fps)))
+
+    media_path = Path(video.processed_path or video.raw_path)
+    frames = tracking_provider.track_bidirectional(
+        media_path,
+        fps=fps,
+        start_frame=start_frame,
+        end_frame=end_frame,
+        anchor_frame=anchor_frame,
+        anchor_box=anchor_box,
+        sample_fps=sample_fps,
+    )
+
+    resolved_label = (
+        (label or "").strip()
+        or (event.canonical_label if event is not None else "")
+        or "tracked_subject"
+    )
+    track = Track(
+        video_id=video_id,
+        label=resolved_label,
+        seed_source=seed_source,
+        tracker_model=tracking_provider.model_name,
+    )
+    db.add(track)
+    db.commit()
+    db.refresh(track)
+    assert track.id is not None
+
+    kf_rows = [
+        TrackKeyframe(
+            track_id=track.id,
+            frame_idx=f.frame_idx,
+            video_time_s=f.video_time_s,
+            x_norm=f.x_norm,
+            y_norm=f.y_norm,
+            w_norm=f.w_norm,
+            h_norm=f.h_norm,
+            visible=f.visible,
+        )
+        for f in frames
+    ]
+    db.add_all(kf_rows)
+    if event is not None and not event.is_locked:
+        event.track_id = track.id
+        db.add(event)
+    db.commit()
+    db.refresh(track)
+    for kf in kf_rows:
+        db.refresh(kf)
+    return track, kf_rows
+
+
+def repropagate_track_with_corrections(
+    db: Session,
+    *,
+    track_id: int,
+    tracking_provider: TrackingProvider,
+    correction_points: Sequence[TrackSeedPoint],
+    sample_fps: float = 10.0,
+) -> tuple[Track, list[TrackKeyframe]]:
+    """Re-propagate an existing Track using researcher positive/negative click corrections."""
+    track = db.get(Track, track_id)
+    if track is None:
+        raise TrackNotFoundError(f"Track {track_id} not found")
+    video = db.get(Video, track.video_id)
+    if video is None:
+        raise VideoTrackMissingError(f"Video {track.video_id} not found")
+
+    existing_kfs = list(
+        db.exec(
+            select(TrackKeyframe)
+            .where(TrackKeyframe.track_id == track_id)
+            .order_by(TrackKeyframe.frame_idx)  # type: ignore[arg-type]
+        ).all()
+    )
+    if existing_kfs:
+        start_frame = existing_kfs[0].frame_idx
+        end_frame = existing_kfs[-1].frame_idx
+        mid_kf = existing_kfs[len(existing_kfs) // 2]
+        anchor_frame = mid_kf.frame_idx
+        anchor_box = (mid_kf.x_norm, mid_kf.y_norm, mid_kf.w_norm, mid_kf.h_norm)
+    else:
+        start_frame, end_frame = 0, max(0, video.frame_count - 1)
+        anchor_frame = start_frame
+        anchor_box = (0.42, 0.42, 0.14, 0.20)
+
+    media_path = Path(video.processed_path or video.raw_path)
+    frames = tracking_provider.track_bidirectional(
+        media_path,
+        fps=max(1.0, video.fps),
+        start_frame=start_frame,
+        end_frame=end_frame,
+        anchor_frame=anchor_frame,
+        anchor_box=anchor_box,
+        correction_points=correction_points,
+        sample_fps=sample_fps,
+    )
+
+    db.exec(delete(TrackKeyframe).where(TrackKeyframe.track_id == track_id))  # type: ignore[arg-type]
+    new_rows = [
+        TrackKeyframe(
+            track_id=track_id,
+            frame_idx=f.frame_idx,
+            video_time_s=f.video_time_s,
+            x_norm=f.x_norm,
+            y_norm=f.y_norm,
+            w_norm=f.w_norm,
+            h_norm=f.h_norm,
+            visible=f.visible,
+        )
+        for f in frames
+    ]
+    db.add_all(new_rows)
+    db.commit()
+    db.refresh(track)
+    for kf in new_rows:
+        db.refresh(kf)
+    return track, new_rows
+
+
+def list_video_tracks(db: Session, video_id: int) -> list[Track]:
+    """List all Tracks for a video."""
+    return list(
+        db.exec(
+            select(Track).where(Track.video_id == video_id).order_by(Track.id.desc())  # type: ignore[union-attr]
+        ).all()
+    )
+
+
+def get_track_with_keyframes(db: Session, track_id: int) -> tuple[Track, list[TrackKeyframe]]:
+    """Return a Track and its ordered TrackKeyframes."""
+    track = db.get(Track, track_id)
+    if track is None:
+        raise TrackNotFoundError(f"Track {track_id} not found")
+    kfs = list(
+        db.exec(
+            select(TrackKeyframe)
+            .where(TrackKeyframe.track_id == track_id)
+            .order_by(TrackKeyframe.frame_idx)  # type: ignore[arg-type]
+        ).all()
+    )
+    return track, kfs
+
+
+def delete_track(db: Session, track_id: int) -> None:
+    """Clear CanonicalEvent links and delete Track + TrackKeyframes."""
+    track = db.get(Track, track_id)
+    if track is None:
+        raise TrackNotFoundError(f"Track {track_id} not found")
+
+    linked_events = list(
+        db.exec(select(CanonicalEvent).where(CanonicalEvent.track_id == track_id)).all()
+    )
+    for ev in linked_events:
+        ev.track_id = None
+        db.add(ev)
+
+    db.exec(delete(TrackKeyframe).where(TrackKeyframe.track_id == track_id))  # type: ignore[arg-type]
+    db.delete(track)
+    db.commit()

@@ -89,9 +89,9 @@ Always align code, API routes, and SQLModel/SQLite tables with these canonical n
 | `pyproject.toml` | Python 3.12 project config, dependencies (`nicegui`, `sqlmodel`, `av`, `imageio-ffmpeg`), and `ruff`/`mypy`/`pytest` settings. |
 | `.github/workflows/ci.yml` | GitHub Actions CI pipeline running `ruff`, `mypy`, and `pytest`. |
 | `pbs_lifeguarding/` | Core Python package (config, SQLModel domain models, SQLite DB, FastAPI/NiceGUI entrypoint). |
-| `pbs_lifeguarding/api/` | FastAPI REST routers (`videos.py`, `sessions.py`, `transcription.py`, `consensus.py`). |
-| `pbs_lifeguarding/providers/` | Pluggable AI provider protocols & backends (`transcription.py`, `consensus.py`). |
-| `pbs_lifeguarding/services/` | Domain services (`video_ingest.py`, `sessions.py`, `transcription.py`, `irr.py`, `consensus.py`). |
+| `pbs_lifeguarding/api/` | FastAPI REST routers (`videos.py`, `sessions.py`, `transcription.py`, `consensus.py`, `tracking.py`). |
+| `pbs_lifeguarding/providers/` | Pluggable AI provider protocols & backends (`transcription.py`, `consensus.py`, `grounding.py`, `tracking.py`). |
+| `pbs_lifeguarding/services/` | Domain services (`video_ingest.py`, `sessions.py`, `transcription.py`, `irr.py`, `consensus.py`, `tracking.py`). |
 | `pbs_lifeguarding/static/` | Browser-side vanilla JS helpers (`live_annotator.js` for MediaRecorder, telemetry, and click overlay). |
 | `pbs_lifeguarding/ui/` | NiceGUI UI pages (`videos_page.py`, `annotate_page.py`, `consensus_page.py`) and shared `AppShell` (`shell.py`). |
 | `tests/` | `pytest` unit and API tests with isolated temporary SQLite/storage fixtures. |

@@ -1,0 +1,194 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+from sqlmodel import Session
+
+from pbs_lifeguarding.models import CanonicalEvent, ClickMarker, ExpertSession, Video
+from pbs_lifeguarding.providers.grounding import HeuristicGroundingProvider
+from pbs_lifeguarding.providers.tracking import InterpolatedTrackingProvider
+from pbs_lifeguarding.services.tracking import resolve_hybrid_seed
+
+
+def _seed_video_and_event(
+    db: Session,
+    *,
+    with_click: bool = False,
+) -> tuple[Video, CanonicalEvent]:
+    video = Video(
+        filename="pool_track.mp4",
+        sha256=("c" if with_click else "d") * 64,
+        raw_path="data/raw/ccc.mp4",
+        width=1280,
+        height=720,
+        fps=30.0,
+        frame_count=150,
+        duration_s=5.0,
+    )
+    db.add(video)
+    db.commit()
+    db.refresh(video)
+    assert video.id is not None
+
+    if with_click:
+        sess = ExpertSession(video_id=video.id, expert_name="exp_01")
+        db.add(sess)
+        db.commit()
+        db.refresh(sess)
+        assert sess.id is not None
+        db.add(
+            ClickMarker(
+                session_id=sess.id,
+                x_norm=0.45,
+                y_norm=0.52,
+                video_time_s=2.0,
+                recording_ms=2000,
+                note="boy in blue shorts",
+            )
+        )
+        db.commit()
+
+    ev = CanonicalEvent(
+        video_id=video.id,
+        canonical_label="boy in blue shorts drowning",
+        category="drowning",
+        start_time_s=1.5,
+        end_time_s=3.5,
+        expert_count=2,
+        total_experts=2,
+        agreement_score=1.0,
+    )
+    db.add(ev)
+    db.commit()
+    db.refresh(ev)
+    return video, ev
+
+
+def test_hybrid_seed_priority_manual_clicks_vlm(db_session: Session) -> None:
+    """Seed priority: manual_seed > expert ClickMarkers > VLM grounding fallback."""
+    grounding = HeuristicGroundingProvider()
+
+    video_no_clicks, ev_no_clicks = _seed_video_and_event(db_session, with_click=False)
+    assert video_no_clicks.id is not None
+
+    # 1. Explicit manual seed wins
+    source_m, box_m, frame_m = resolve_hybrid_seed(
+        db_session,
+        video=video_no_clicks,
+        event=ev_no_clicks,
+        grounding_provider=grounding,
+        manual_seed=(0.2, 0.3, 0.1, 0.2, 45),
+    )
+    assert source_m == "manual"
+    assert frame_m == 45
+    assert box_m == (0.2, 0.3, 0.1, 0.2)
+
+    # 2. VLM fallback when no clicks exist
+    source_v, box_v, frame_v = resolve_hybrid_seed(
+        db_session,
+        video=video_no_clicks,
+        event=ev_no_clicks,
+        grounding_provider=grounding,
+    )
+    assert source_v == "vlm_proposal"
+    assert 0.0 <= box_v[0] <= 1.0
+    assert frame_v >= 0
+
+    # 3. Expert clicks win over VLM fallback
+    video_clicks, ev_clicks = _seed_video_and_event(db_session, with_click=True)
+    source_c, box_c, frame_c = resolve_hybrid_seed(
+        db_session,
+        video=video_clicks,
+        event=ev_clicks,
+        grounding_provider=grounding,
+    )
+    assert source_c == "expert_clicks"
+    assert frame_c == 60
+    assert 0.0 <= box_c[0] <= 1.0
+
+
+def test_bidirectional_tracking_and_api_lifecycle(
+    api_client: TestClient,
+    synthetic_mp4: Path,
+) -> None:
+    """Generate full-video & windowed tracks, correct keyframes, and safely delete track."""
+    with synthetic_mp4.open("rb") as f:
+        vid_resp = api_client.post(
+            "/api/videos/upload",
+            files={"file": ("track_clip.mp4", f, "video/mp4")},
+            data={"normalize_cfr": "false"},
+        )
+    assert vid_resp.status_code == 201
+    video_id = vid_resp.json()["id"]
+
+    engine = api_client.app.state.engine  # type: ignore[union-attr]
+    api_client.app.state.grounding_provider = HeuristicGroundingProvider()  # type: ignore[union-attr]
+    api_client.app.state.tracking_provider = InterpolatedTrackingProvider()  # type: ignore[union-attr]
+
+    with Session(engine) as db:
+        ev = CanonicalEvent(
+            video_id=video_id,
+            canonical_label="boy in blue shorts drowning",
+            category="drowning",
+            start_time_s=0.1,
+            end_time_s=0.3,
+            expert_count=2,
+            total_experts=2,
+            agreement_score=1.0,
+        )
+        db.add(ev)
+        db.commit()
+        db.refresh(ev)
+        event_id = ev.id
+
+    # Generate full-video track
+    gen_resp = api_client.post(
+        f"/api/videos/{video_id}/tracks/generate",
+        json={"event_id": event_id, "label": "boy in blue shorts", "full_video": True},
+    )
+    assert gen_resp.status_code == 201
+    track_payload = gen_resp.json()
+    track_id = track_payload["track"]["id"]
+    keyframes = track_payload["keyframes"]
+    assert len(keyframes) >= 2
+    assert keyframes[0]["frame_idx"] == 0
+    assert keyframes[-1]["frame_idx"] == 14
+    for kf in keyframes:
+        assert 0.0 <= kf["x_norm"] <= 1.0
+        assert 0.0 <= kf["y_norm"] <= 1.0
+        assert 0.0 <= kf["w_norm"] <= 1.0
+        assert 0.0 <= kf["h_norm"] <= 1.0
+
+    # List & get
+    list_resp = api_client.get(f"/api/videos/{video_id}/tracks")
+    assert list_resp.status_code == 200
+    assert len(list_resp.json()) == 1
+
+    get_resp = api_client.get(f"/api/tracks/{track_id}")
+    assert get_resp.status_code == 200
+    assert len(get_resp.json()["keyframes"]) == len(keyframes)
+
+    # Re-propagate with positive/negative correction points
+    corr_resp = api_client.post(
+        f"/api/tracks/{track_id}/correct",
+        json={
+            "points": [
+                {"frame_idx": 7, "x_norm": 0.62, "y_norm": 0.48, "label": 1},
+                {"frame_idx": 7, "x_norm": 0.10, "y_norm": 0.10, "label": 0},
+            ]
+        },
+    )
+    assert corr_resp.status_code == 200
+    updated_kfs = corr_resp.json()["keyframes"]
+    mid_kf = min(updated_kfs, key=lambda k: abs(k["frame_idx"] - 7))
+    assert abs((mid_kf["x_norm"] + mid_kf["w_norm"] / 2.0) - 0.62) < 0.08
+
+    # Delete track clears CanonicalEvent.track_id safely
+    del_resp = api_client.delete(f"/api/tracks/{track_id}")
+    assert del_resp.status_code == 204
+    assert api_client.get(f"/api/tracks/{track_id}").status_code == 404
+    with Session(engine) as db:
+        refreshed_ev = db.get(CanonicalEvent, event_id)
+        assert refreshed_ev is not None
+        assert refreshed_ev.track_id is None
