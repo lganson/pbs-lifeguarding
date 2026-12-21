@@ -1,0 +1,306 @@
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from nicegui import ui
+from sqlmodel import Session, select
+
+from pbs_lifeguarding.config import AppSettings
+from pbs_lifeguarding.models import ExpertSession, Video
+from pbs_lifeguarding.services.sessions import (
+    SessionLockedError,
+    create_expert_session,
+    delete_click_marker,
+    finalize_expert_session,
+    list_click_markers,
+    update_click_marker,
+)
+from pbs_lifeguarding.ui.shell import render_shell
+
+
+def register_annotate_page(settings: AppSettings, engine: object) -> None:
+    """Register the /annotate Live Expert Annotation NiceGUI page."""
+    _ = settings
+
+    @ui.page("/annotate")
+    def annotate_page(video_id: int | None = None, session_id: int | None = None) -> None:
+        render_shell("/annotate", subtitle="LIVE EXPERT ANNOTATION & TELEMETRY")
+        ui.add_head_html('<script src="/static/live_annotator.js"></script>')
+
+        with Session(engine) as db:  # type: ignore[arg-type]
+            videos = list(db.exec(select(Video).order_by(Video.id.desc())).all())  # type: ignore[union-attr]
+            active_session: ExpertSession | None = (
+                db.get(ExpertSession, session_id) if session_id is not None else None
+            )
+
+        selected_video_id: int | None = (
+            active_session.video_id
+            if active_session is not None
+            else (video_id if video_id is not None else (videos[0].id if videos else None))
+        )
+
+        state: dict[str, Any] = {
+            "video_id": selected_video_id,
+            "session_id": active_session.id if active_session else None,
+            "expert_name": active_session.expert_name if active_session else "expert_01",
+            "allow_pause": active_session.allow_pause if active_session else True,
+            "allow_rewind": active_session.allow_rewind if active_session else True,
+            "allow_scrub": active_session.allow_scrub if active_session else True,
+            "is_locked": active_session.is_locked if active_session else False,
+        }
+
+        def _configure_js() -> None:
+            sid = state["session_id"]
+            markers_payload: list[dict[str, Any]] = []
+            if sid is not None:
+                with Session(engine) as db:  # type: ignore[arg-type]
+                    markers_payload = [
+                        {
+                            "id": m.id,
+                            "x_norm": m.x_norm,
+                            "y_norm": m.y_norm,
+                            "video_time_s": m.video_time_s,
+                            "note": m.note,
+                        }
+                        for m in list_click_markers(db, sid)
+                    ]
+            opts = json.dumps(
+                {
+                    "sessionId": sid,
+                    "allowPause": state["allow_pause"],
+                    "allowRewind": state["allow_rewind"],
+                    "allowScrub": state["allow_scrub"],
+                    "markers": markers_payload,
+                }
+            )
+            ui.run_javascript(f"window.pbsAnnotator && window.pbsAnnotator.configure({opts});")
+
+        with ui.column().classes("w-full max-w-7xl mx-auto px-6 py-6 gap-5"):
+            if not videos:
+                with ui.column().classes("pbs-card w-full p-8 items-center gap-3"):
+                    ui.label("No videos available for annotation.").classes(
+                        "text-base font-semibold text-zinc-900"
+                    )
+                    ui.label("Ingest an MP4 video in the Video Library first.").classes(
+                        "text-sm text-zinc-600"
+                    )
+                    ui.link("Go to Video Library", "/videos").classes(
+                        "pbs-mono text-xs px-3 py-2 bg-zinc-900 text-white rounded-sm no-underline"
+                    )
+                return
+
+            video_options = {v.id: f"#{v.id} — {v.filename} ({v.duration_s:.1f}s)" for v in videos}
+
+            # Session Setup & Protocol Toggles Bar
+            with ui.column().classes("pbs-card w-full p-4 gap-3"):
+                ui.label("SESSION PROTOCOL & CONTROLS").classes("pbs-mono text-xs text-zinc-500")
+                with ui.row().classes("w-full items-center gap-4 flex-wrap"):
+                    ui.select(
+                        options=video_options,
+                        value=state["video_id"],
+                        label="Video",
+                        on_change=lambda e: state.__setitem__("video_id", e.value),
+                    ).classes("min-w-[240px]")
+
+                    ui.input(
+                        label="Expert ID / Name",
+                        value=state["expert_name"],
+                        on_change=lambda e: state.__setitem__("expert_name", e.value),
+                    ).classes("min-w-[180px]")
+
+                    ui.checkbox(
+                        "Allow Pause",
+                        value=state["allow_pause"],
+                        on_change=lambda e: state.__setitem__("allow_pause", bool(e.value)),
+                    )
+                    ui.checkbox(
+                        "Allow Rewind / Go Back",
+                        value=state["allow_rewind"],
+                        on_change=lambda e: state.__setitem__("allow_rewind", bool(e.value)),
+                    )
+                    ui.checkbox(
+                        "Allow Scrubbing",
+                        value=state["allow_scrub"],
+                        on_change=lambda e: state.__setitem__("allow_scrub", bool(e.value)),
+                    )
+
+                    async def handle_create_session() -> None:
+                        if state["video_id"] is None or not str(state["expert_name"]).strip():
+                            ui.notify("Select a video and enter an expert name.", type="warning")
+                            return
+                        with Session(engine) as db:  # type: ignore[arg-type]
+                            created = create_expert_session(
+                                db,
+                                video_id=int(state["video_id"]),
+                                expert_name=str(state["expert_name"]),
+                                allow_pause=bool(state["allow_pause"]),
+                                allow_rewind=bool(state["allow_rewind"]),
+                                allow_scrub=bool(state["allow_scrub"]),
+                            )
+                        state["session_id"] = created.id
+                        state["is_locked"] = False
+                        _configure_js()
+                        markers_sidebar.refresh()
+                        session_controls.refresh()
+                        ui.notify(f"Session #{created.id} ready.", type="positive")
+
+                    ui.button("Create Session", on_click=handle_create_session).props(
+                        "unelevated color=dark"
+                    ).classes("pbs-mono text-xs")
+
+                @ui.refreshable
+                def session_controls() -> None:
+                    sid = state["session_id"]
+                    with ui.row().classes("w-full items-center justify-between gap-3 flex-wrap"):
+                        if sid is None:
+                            ui.label("Create a session to enable mic + click capture.").classes(
+                                "pbs-mono text-xs text-zinc-500"
+                            )
+                        else:
+                            lock_badge = "LOCKED" if state["is_locked"] else "UNLOCKED"
+                            ui.label(f"ACTIVE SESSION #{sid} [{lock_badge}]").classes(
+                                "pbs-mono text-xs font-semibold text-zinc-800"
+                            )
+                        with ui.row().classes("items-center gap-2"):
+                            ui.button(
+                                "Start Recording",
+                                on_click=lambda: ui.run_javascript(
+                                    "window.pbsAnnotator && window.pbsAnnotator.startRecording();"
+                                ),
+                            ).props("unelevated color=negative").set_enabled(
+                                sid is not None and not state["is_locked"]
+                            )
+                            ui.button(
+                                "Stop & Save",
+                                on_click=lambda: ui.run_javascript(
+                                    "window.pbsAnnotator && window.pbsAnnotator.stopRecording();"
+                                ),
+                            ).props("outline color=dark").set_enabled(
+                                sid is not None and not state["is_locked"]
+                            )
+
+                            async def handle_finalize() -> None:
+                                if state["session_id"] is None:
+                                    return
+                                with Session(engine) as db:  # type: ignore[arg-type]
+                                    finalize_expert_session(db, int(state["session_id"]))
+                                state["is_locked"] = True
+                                session_controls.refresh()
+                                markers_sidebar.refresh()
+                                ui.notify("Session finalized & locked.", type="positive")
+
+                            ui.button("Finalize & Lock", on_click=handle_finalize).props(
+                                "unelevated color=dark"
+                            ).set_enabled(sid is not None and not state["is_locked"])
+
+                session_controls()
+
+            # Main Workspace: Video + Click Overlay (left) & Click Markers Sidebar (right)
+            with ui.row().classes("w-full items-start gap-5 flex-wrap lg:flex-nowrap"):
+                with ui.column().classes("pbs-card flex-1 min-w-[320px] p-4 gap-3"):
+                    with ui.row().classes("w-full items-center justify-between"):
+                        ui.label("VIDEO & SPATIAL CLICK OVERLAY").classes(
+                            "pbs-mono text-xs text-zinc-500"
+                        )
+                        ui.html(
+                            '<span id="pbs-live-status" class="pbs-mono text-xs text-zinc-600">'
+                            "IDLE</span>",
+                            sanitize=False,
+                        )
+
+                    vid_id = state["video_id"]
+                    ui.html(
+                        f"""
+                        <div style="position:relative;width:100%;background:#09090b;
+                                    border-radius:2px;overflow:hidden;">
+                          <video id="pbs-video" src="/api/videos/{vid_id}/stream" controls
+                                 style="width:100%;max-height:540px;display:block;
+                                        object-fit:contain;">
+                          </video>
+                          <canvas id="pbs-overlay-canvas"
+                                  style="position:absolute;inset:0;width:100%;
+                                         height:calc(100% - 48px);cursor:crosshair;">
+                          </canvas>
+                        </div>
+                        """,
+                        sanitize=False,
+                    ).classes("w-full")
+
+                with ui.column().classes("pbs-card w-full lg:w-[380px] p-4 gap-3"):
+                    ui.label("CLICK MARKERS & REFINEMENT").classes("pbs-mono text-xs text-zinc-500")
+
+                    @ui.refreshable
+                    def markers_sidebar() -> None:
+                        sid = state["session_id"]
+                        if sid is None:
+                            ui.label("No active session.").classes("text-xs text-zinc-500")
+                            return
+                        with Session(engine) as db:  # type: ignore[arg-type]
+                            markers = list_click_markers(db, int(sid))
+                        if not markers:
+                            ui.label(
+                                "Click anywhere on the video to mark an event location."
+                            ).classes("text-xs text-zinc-500")
+                            return
+
+                        for m in markers:
+                            with ui.column().classes(
+                                "w-full p-2.5 border border-zinc-200 rounded-sm gap-2"
+                            ):
+                                with ui.row().classes("w-full items-center justify-between"):
+                                    ui.label(
+                                        f"@{m.video_time_s:.2f}s ({m.x_norm:.2f}, {m.y_norm:.2f})"
+                                    ).classes("pbs-mono text-xs font-semibold text-zinc-800")
+                                    with ui.row().classes("gap-1"):
+                                        ui.button(
+                                            "Jump",
+                                            on_click=lambda _e, t=m.video_time_s: ui.run_javascript(
+                                                f"window.pbsAnnotator && "
+                                                f"window.pbsAnnotator.jumpTo({t});"
+                                            ),
+                                        ).props("flat dense size=sm").classes("pbs-mono text-xs")
+
+                                        async def _delete(_e: Any, cid: int = m.id or 0) -> None:
+                                            try:
+                                                with Session(engine) as db:  # type: ignore[arg-type]
+                                                    delete_click_marker(
+                                                        db,
+                                                        session_id=int(sid),
+                                                        click_id=cid,
+                                                    )
+                                                markers_sidebar.refresh()
+                                                _configure_js()
+                                            except SessionLockedError as exc:
+                                                ui.notify(str(exc), type="negative")
+
+                                        ui.button("Del", on_click=_delete).props(
+                                            "flat dense size=sm color=negative"
+                                        ).classes("pbs-mono text-xs").set_enabled(
+                                            not state["is_locked"]
+                                        )
+
+                                async def _save_note(e: Any, cid: int = m.id or 0) -> None:
+                                    try:
+                                        with Session(engine) as db:  # type: ignore[arg-type]
+                                            update_click_marker(
+                                                db,
+                                                session_id=int(sid),
+                                                click_id=cid,
+                                                note=str(e.value or ""),
+                                            )
+                                    except SessionLockedError as exc:
+                                        ui.notify(str(exc), type="negative")
+
+                                ui.input(
+                                    placeholder="Event description (e.g. boy in blue shorts)",
+                                    value=m.note,
+                                    on_change=_save_note,
+                                ).props("dense outlined").classes("w-full text-xs").set_enabled(
+                                    not state["is_locked"]
+                                )
+
+                    markers_sidebar()
+
+        ui.on("pbs-click-saved", lambda _e: markers_sidebar.refresh())
+        ui.timer(0.15, _configure_js, once=True)

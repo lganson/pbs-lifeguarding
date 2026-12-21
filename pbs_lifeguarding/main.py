@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
 from nicegui import app as nicegui_app
 from nicegui import ui
 
 from pbs_lifeguarding import __version__
+from pbs_lifeguarding.api.sessions import router as sessions_router
 from pbs_lifeguarding.api.videos import router as videos_router
 from pbs_lifeguarding.config import AppSettings
 from pbs_lifeguarding.db import create_db_engine, init_db
+from pbs_lifeguarding.ui.annotate_page import register_annotate_page
 from pbs_lifeguarding.ui.shell import render_shell
 from pbs_lifeguarding.ui.videos_page import register_videos_page
 
@@ -15,6 +20,11 @@ from pbs_lifeguarding.ui.videos_page import register_videos_page
 def register_api_routes(target_app: FastAPI, settings: AppSettings) -> None:
     """Register REST API endpoints on the given FastAPI application."""
     target_app.include_router(videos_router)
+    target_app.include_router(sessions_router)
+
+    static_dir = Path(__file__).resolve().parent / "static"
+    if static_dir.exists():
+        target_app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
     @target_app.get("/api/health")
     def health() -> dict[str, str]:
@@ -28,6 +38,7 @@ def register_api_routes(target_app: FastAPI, settings: AppSettings) -> None:
 def register_ui_pages(settings: AppSettings, engine: object) -> None:
     """Register NiceGUI pages."""
     register_videos_page(settings, engine)
+    register_annotate_page(settings, engine)
 
     @ui.page("/")
     def dashboard_page() -> None:
@@ -79,15 +90,6 @@ def register_ui_pages(settings: AppSettings, engine: object) -> None:
                     ui.label(f"DB: {settings.db_path}").classes(
                         "pbs-mono text-xs text-zinc-600 break-all"
                     )
-
-    @ui.page("/annotate")
-    def annotate_placeholder_page() -> None:
-        render_shell("/annotate")
-        with ui.column().classes("w-full max-w-7xl mx-auto px-6 py-8 gap-3"):
-            ui.label("Live Expert Annotation").classes("text-2xl font-semibold text-zinc-900")
-            ui.label("Live annotation workspace will be mounted here in [P1-03].").classes(
-                "text-sm text-zinc-600"
-            )
 
 
 def create_app(settings: AppSettings | None = None, *, mount_ui: bool = True) -> FastAPI:
