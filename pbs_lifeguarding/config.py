@@ -14,6 +14,7 @@ class AppSettings(BaseSettings):
     data_dir: Path = Path("data")
     db_path: Path = Path("data/pbs_lifeguarding.db")
     hardware_preset: Literal["light", "balanced", "high-accuracy"] = "balanced"
+    asr_provider: Literal["faster-whisper", "mock"] = "faster-whisper"
     host: str = "127.0.0.1"
     port: int = 8080
 
