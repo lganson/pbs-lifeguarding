@@ -5,13 +5,16 @@ from nicegui import app as nicegui_app
 from nicegui import ui
 
 from pbs_lifeguarding import __version__
+from pbs_lifeguarding.api.videos import router as videos_router
 from pbs_lifeguarding.config import AppSettings
 from pbs_lifeguarding.db import create_db_engine, init_db
 from pbs_lifeguarding.ui.shell import render_shell
+from pbs_lifeguarding.ui.videos_page import register_videos_page
 
 
 def register_api_routes(target_app: FastAPI, settings: AppSettings) -> None:
     """Register REST API endpoints on the given FastAPI application."""
+    target_app.include_router(videos_router)
 
     @target_app.get("/api/health")
     def health() -> dict[str, str]:
@@ -22,9 +25,11 @@ def register_api_routes(target_app: FastAPI, settings: AppSettings) -> None:
         }
 
 
-def register_ui_pages(settings: AppSettings) -> None:
+def register_ui_pages(settings: AppSettings, engine: object) -> None:
     """Register NiceGUI pages."""
+    register_videos_page(settings, engine)
 
+    @ui.page("/")
     @ui.page("/")
     def dashboard_page() -> None:
         render_shell("/")
@@ -76,15 +81,6 @@ def register_ui_pages(settings: AppSettings) -> None:
                         "pbs-mono text-xs text-zinc-600 break-all"
                     )
 
-    @ui.page("/videos")
-    def videos_placeholder_page() -> None:
-        render_shell("/videos")
-        with ui.column().classes("w-full max-w-7xl mx-auto px-6 py-8 gap-3"):
-            ui.label("Video Library").classes("text-2xl font-semibold text-zinc-900")
-            ui.label("Video ingest pipeline will be mounted here in [P1-02].").classes(
-                "text-sm text-zinc-600"
-            )
-
     @ui.page("/annotate")
     def annotate_placeholder_page() -> None:
         render_shell("/annotate")
@@ -106,7 +102,7 @@ def create_app(settings: AppSettings | None = None, *, mount_ui: bool = True) ->
         nicegui_app.state.settings = resolved
         nicegui_app.state.engine = engine
         register_api_routes(nicegui_app, resolved)
-        register_ui_pages(resolved)
+        register_ui_pages(resolved, engine)
         return nicegui_app
 
     api_app = FastAPI(title="PBS Lifeguarding API", version=__version__)

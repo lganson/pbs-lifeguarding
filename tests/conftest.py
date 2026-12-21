@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Generator
 from pathlib import Path
 
+import av
 import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import Session
@@ -39,3 +40,23 @@ def api_client(tmp_settings: AppSettings) -> Generator[TestClient, None, None]:
     fastapi_app = create_app(tmp_settings, mount_ui=False)
     with TestClient(fastapi_app) as client:
         yield client
+
+
+@pytest.fixture()
+def synthetic_mp4(tmp_path: Path) -> Path:
+    """Create a tiny synthetic 320x240 30fps MP4 clip for testing."""
+    out_path = tmp_path / "synthetic_pool.mp4"
+    with av.open(str(out_path), mode="w") as container:
+        stream = container.add_stream("libx264", rate=30)
+        stream.width = 320
+        stream.height = 240
+        stream.pix_fmt = "yuv420p"
+        for i in range(15):
+            frame = av.VideoFrame(320, 240, "rgb24")
+            for plane in frame.planes:
+                plane.update(bytes([min(255, i * 16)] * plane.buffer_size))
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    return out_path
