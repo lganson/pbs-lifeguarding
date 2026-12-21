@@ -89,9 +89,10 @@ Always align code, API routes, and SQLModel/SQLite tables with these canonical n
 | `pyproject.toml` | Python 3.12 project config, dependencies (`nicegui`, `sqlmodel`, `av`, `imageio-ffmpeg`), and `ruff`/`mypy`/`pytest` settings. |
 | `.github/workflows/ci.yml` | GitHub Actions CI pipeline running `ruff`, `mypy`, and `pytest`. |
 | `pbs_lifeguarding/` | Core Python package (config, SQLModel domain models, SQLite DB, FastAPI/NiceGUI entrypoint). |
-| `pbs_lifeguarding/api/` | FastAPI REST routers (`videos.py`). |
-| `pbs_lifeguarding/services/` | Domain services (`video_ingest.py` for PyAV probing & FFmpeg CFR normalization). |
-| `pbs_lifeguarding/ui/` | NiceGUI UI pages (`videos_page.py`) and shared `AppShell` navigation header (`shell.py`). |
+| `pbs_lifeguarding/api/` | FastAPI REST routers (`videos.py`, `sessions.py`). |
+| `pbs_lifeguarding/services/` | Domain services (`video_ingest.py`, `sessions.py`). |
+| `pbs_lifeguarding/static/` | Browser-side vanilla JS helpers (`live_annotator.js` for MediaRecorder, telemetry, and click overlay). |
+| `pbs_lifeguarding/ui/` | NiceGUI UI pages (`videos_page.py`, `annotate_page.py`) and shared `AppShell` (`shell.py`). |
 | `tests/` | `pytest` unit and API tests with isolated temporary SQLite/storage fixtures. |
 
 ---
