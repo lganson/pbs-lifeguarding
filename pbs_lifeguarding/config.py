@@ -16,6 +16,9 @@ class AppSettings(BaseSettings):
     hardware_preset: Literal["light", "balanced", "high-accuracy"] = "balanced"
     asr_provider: Literal["faster-whisper", "mock"] = "faster-whisper"
     consensus_provider: Literal["heuristic", "ollama", "openai-compatible"] = "heuristic"
+    grounding_provider: Literal["heuristic", "florence2", "qwen25-vl"] = "heuristic"
+    tracking_provider: Literal["interpolated", "sam2"] = "interpolated"
+    tracking_sample_fps: float | None = None
     ollama_base_url: str = "http://127.0.0.1:11434"
     llm_api_url: str | None = None
     llm_api_key: str | None = None
