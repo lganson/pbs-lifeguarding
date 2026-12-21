@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import html
 from typing import Any
 
 from nicegui import ui
 from sqlmodel import Session, select
 
 from pbs_lifeguarding.config import AppSettings
-from pbs_lifeguarding.models import CanonicalEvent, Video
+from pbs_lifeguarding.models import Video
 from pbs_lifeguarding.providers.consensus import get_consensus_provider
 from pbs_lifeguarding.services.consensus import (
     EventLockedError,
@@ -144,7 +145,7 @@ def register_consensus_page(settings: AppSettings, engine: object) -> None:
                                             * 100.0,
                                         ),
                                     )
-                                    txt = str(seg["text"]).replace('"', "&quot;")
+                                    txt = html.escape(str(seg["text"]), quote=True)
                                     bars_html += (
                                         f'<div title="{txt}" style="position:absolute;top:4px;'
                                         f"bottom:4px;left:{left_pct:.2f}%;width:{width_pct:.2f}%;"
@@ -296,5 +297,3 @@ def register_consensus_page(settings: AppSettings, engine: object) -> None:
                             )
 
             consensus_body()
-
-        _ = CanonicalEvent

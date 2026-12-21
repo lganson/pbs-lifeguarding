@@ -218,6 +218,8 @@ def update_canonical_event(
         ev.start_time_s = max(0.0, start_time_s)
     if end_time_s is not None:
         ev.end_time_s = max(ev.start_time_s, end_time_s)
+    else:
+        ev.end_time_s = max(ev.start_time_s, ev.end_time_s)
     db.add(ev)
     db.commit()
     db.refresh(ev)
@@ -231,9 +233,10 @@ def merge_canonical_events(
     canonical_label: str | None = None,
 ) -> CanonicalEvent:
     """Merge 2+ unlocked CanonicalEvents on the same video into a single event."""
-    if len(event_ids) < 2:
-        raise ValueError("At least 2 event_ids are required to merge")
-    events = [_require_unlocked_event(db, eid) for eid in event_ids]
+    unique_ids = list(dict.fromkeys(event_ids))
+    if len(unique_ids) < 2:
+        raise ValueError("At least 2 distinct event_ids are required to merge")
+    events = [_require_unlocked_event(db, eid) for eid in unique_ids]
     video_ids = {e.video_id for e in events}
     if len(video_ids) != 1:
         raise ValueError("Cannot merge events from different videos")
