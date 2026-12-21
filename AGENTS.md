@@ -86,6 +86,11 @@ Always align code, API routes, and SQLModel/SQLite tables with these canonical n
 | `AGENTS.md` | Agent guardrails, TDD workflow, UI visual verification loop, and living directory map. |
 | `README.md` | Project overview, architecture summary, and local setup instructions. |
 | `.gitignore` | Python, uv, SQLite, local media `data/`, and temporary artifact exclusions. |
+| `pyproject.toml` | Python 3.12 project config, dependencies (`nicegui`, `sqlmodel`, `av`, `imageio-ffmpeg`), and `ruff`/`mypy`/`pytest` settings. |
+| `.github/workflows/ci.yml` | GitHub Actions CI pipeline running `ruff`, `mypy`, and `pytest`. |
+| `pbs_lifeguarding/` | Core Python package (config, SQLModel domain models, SQLite DB, FastAPI/NiceGUI entrypoint). |
+| `pbs_lifeguarding/ui/` | NiceGUI UI pages and shared `AppShell` navigation header (`shell.py`). |
+| `tests/` | `pytest` unit and API tests with isolated temporary SQLite/storage fixtures. |
 
 ---
 
