@@ -6,6 +6,7 @@ NAV_ITEMS = [
     ("Dashboard", "/"),
     ("Video Library", "/videos"),
     ("Live Annotate", "/annotate"),
+    ("Consensus", "/consensus"),
 ]
 
 

@@ -15,6 +15,11 @@ class AppSettings(BaseSettings):
     db_path: Path = Path("data/pbs_lifeguarding.db")
     hardware_preset: Literal["light", "balanced", "high-accuracy"] = "balanced"
     asr_provider: Literal["faster-whisper", "mock"] = "faster-whisper"
+    consensus_provider: Literal["heuristic", "ollama", "openai-compatible"] = "heuristic"
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    llm_api_url: str | None = None
+    llm_api_key: str | None = None
+    llm_model: str | None = None
     host: str = "127.0.0.1"
     port: int = 8080
 
