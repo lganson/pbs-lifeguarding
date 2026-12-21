@@ -28,6 +28,14 @@ class VideoTrackMissingError(LookupError):
     """Raised when the target Video cannot be found."""
 
 
+class TrackLockedError(RuntimeError):
+    """Raised when a Track is linked to a locked CanonicalEvent."""
+
+
+class EventTrackMismatchError(ValueError):
+    """Raised when an event_id does not belong to the target video_id."""
+
+
 def resolve_hybrid_seed(
     db: Session,
     *,
@@ -101,7 +109,15 @@ def create_track_for_event(
     if video is None:
         raise VideoTrackMissingError(f"Video {video_id} not found")
 
-    event = db.get(CanonicalEvent, event_id) if event_id is not None else None
+    event: CanonicalEvent | None = None
+    if event_id is not None:
+        event = db.get(CanonicalEvent, event_id)
+        if event is None:
+            raise VideoTrackMissingError(f"CanonicalEvent {event_id} not found")
+        if event.video_id != video_id:
+            raise EventTrackMismatchError(
+                f"CanonicalEvent {event_id} belongs to video {event.video_id}, not {video_id}"
+            )
     seed_source, anchor_box, anchor_frame = resolve_hybrid_seed(
         db,
         video=video,
@@ -270,6 +286,10 @@ def delete_track(db: Session, track_id: int) -> None:
     linked_events = list(
         db.exec(select(CanonicalEvent).where(CanonicalEvent.track_id == track_id)).all()
     )
+    if any(ev.is_locked for ev in linked_events):
+        raise TrackLockedError(
+            f"Track {track_id} is referenced by a locked CanonicalEvent and cannot be deleted"
+        )
     for ev in linked_events:
         ev.track_id = None
         db.add(ev)

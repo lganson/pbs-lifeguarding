@@ -184,7 +184,23 @@ def test_bidirectional_tracking_and_api_lifecycle(
     mid_kf = min(updated_kfs, key=lambda k: abs(k["frame_idx"] - 7))
     assert abs((mid_kf["x_norm"] + mid_kf["w_norm"] / 2.0) - 0.62) < 0.08
 
-    # Delete track clears CanonicalEvent.track_id safely
+    # Delete track clears CanonicalEvent.track_id safely when unlocked, but rejects if locked
+    with Session(engine) as db:
+        ev_lock = db.get(CanonicalEvent, event_id)
+        assert ev_lock is not None
+        ev_lock.is_locked = True
+        db.add(ev_lock)
+        db.commit()
+
+    assert api_client.delete(f"/api/tracks/{track_id}").status_code == 409
+
+    with Session(engine) as db:
+        ev_unlock = db.get(CanonicalEvent, event_id)
+        assert ev_unlock is not None
+        ev_unlock.is_locked = False
+        db.add(ev_unlock)
+        db.commit()
+
     del_resp = api_client.delete(f"/api/tracks/{track_id}")
     assert del_resp.status_code == 204
     assert api_client.get(f"/api/tracks/{track_id}").status_code == 404
@@ -192,3 +208,12 @@ def test_bidirectional_tracking_and_api_lifecycle(
         refreshed_ev = db.get(CanonicalEvent, event_id)
         assert refreshed_ev is not None
         assert refreshed_ev.track_id is None
+
+    # Cross-video / missing event_id rejected
+    assert (
+        api_client.post(
+            f"/api/videos/{video_id}/tracks/generate",
+            json={"event_id": 99999, "label": "missing"},
+        ).status_code
+        == 404
+    )

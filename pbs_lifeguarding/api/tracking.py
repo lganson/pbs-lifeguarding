@@ -14,6 +14,8 @@ from pbs_lifeguarding.providers.tracking import (
     get_tracking_provider,
 )
 from pbs_lifeguarding.services.tracking import (
+    EventTrackMismatchError,
+    TrackLockedError,
     TrackNotFoundError,
     VideoTrackMissingError,
     create_track_for_event,
@@ -119,6 +121,8 @@ def generate_track(
             return TrackDetailResponse(track=track, keyframes=keyframes)
         except VideoTrackMissingError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except EventTrackMismatchError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
 @router.get("/api/videos/{video_id}/tracks", response_model=list[Track])
@@ -172,4 +176,6 @@ def remove_track(track_id: int, request: Request) -> Response:
             delete_track(db, track_id)
         except TrackNotFoundError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except TrackLockedError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     return Response(status_code=status.HTTP_204_NO_CONTENT)
