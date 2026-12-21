@@ -8,12 +8,14 @@ from nicegui import app as nicegui_app
 from nicegui import ui
 
 from pbs_lifeguarding import __version__
+from pbs_lifeguarding.api.consensus import router as consensus_router
 from pbs_lifeguarding.api.sessions import router as sessions_router
 from pbs_lifeguarding.api.transcription import router as transcription_router
 from pbs_lifeguarding.api.videos import router as videos_router
 from pbs_lifeguarding.config import AppSettings
 from pbs_lifeguarding.db import create_db_engine, init_db
 from pbs_lifeguarding.ui.annotate_page import register_annotate_page
+from pbs_lifeguarding.ui.consensus_page import register_consensus_page
 from pbs_lifeguarding.ui.shell import render_shell
 from pbs_lifeguarding.ui.videos_page import register_videos_page
 
@@ -23,6 +25,7 @@ def register_api_routes(target_app: FastAPI, settings: AppSettings) -> None:
     target_app.include_router(videos_router)
     target_app.include_router(sessions_router)
     target_app.include_router(transcription_router)
+    target_app.include_router(consensus_router)
 
     static_dir = Path(__file__).resolve().parent / "static"
     if static_dir.exists():
@@ -41,6 +44,7 @@ def register_ui_pages(settings: AppSettings, engine: object) -> None:
     """Register NiceGUI pages."""
     register_videos_page(settings, engine)
     register_annotate_page(settings, engine)
+    register_consensus_page(settings, engine)
 
     @ui.page("/")
     def dashboard_page() -> None:
@@ -80,6 +84,20 @@ def register_ui_pages(settings: AppSettings, engine: object) -> None:
                         "and spatial click markers."
                     ).classes("text-sm text-zinc-600")
                     ui.link("Start Expert Session", "/annotate").classes(
+                        "pbs-mono text-xs px-3 py-2 bg-zinc-900 text-white "
+                        "rounded-sm w-fit no-underline"
+                    )
+
+                with ui.column().classes("pbs-card p-5 flex-1 min-w-[260px] gap-3"):
+                    ui.label("03 // CONSENSUS & IRR").classes("pbs-mono text-xs text-zinc-500")
+                    ui.label("Multi-Expert Event Review").classes(
+                        "text-base font-semibold text-zinc-900"
+                    )
+                    ui.label(
+                        "Cluster expert transcripts into canonical events, inspect "
+                        "Krippendorff's alpha, and lock consensus."
+                    ).classes("text-sm text-zinc-600")
+                    ui.link("Open Consensus Review", "/consensus").classes(
                         "pbs-mono text-xs px-3 py-2 bg-zinc-900 text-white "
                         "rounded-sm w-fit no-underline"
                     )
