@@ -14,6 +14,11 @@ from pbs_lifeguarding.providers.tracking import (
     get_preset_sample_fps,
     get_tracking_provider,
 )
+from pbs_lifeguarding.services.export import (
+    ExportVideoNotFoundError,
+    export_pbsv_bundle,
+    export_sidecar_json,
+)
 from pbs_lifeguarding.services.tracking import (
     TrackLockedError,
     create_track_for_event,
@@ -197,6 +202,38 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                 ui.button("Generate Track", on_click=_generate_track).props(
                     "unelevated color=dark"
                 ).classes("pbs-mono text-xs")
+
+                async def _export_json() -> None:
+                    vid = state["video_id"]
+                    if vid is None:
+                        return
+                    try:
+                        with Session(engine) as db:  # type: ignore[arg-type]
+                            out = export_sidecar_json(db, settings, int(vid))
+                        ui.download(out)
+                        ui.notify(f"Exported {out.name}", type="positive")
+                    except ExportVideoNotFoundError as exc:
+                        ui.notify(str(exc), type="negative")
+
+                async def _export_bundle() -> None:
+                    vid = state["video_id"]
+                    if vid is None:
+                        return
+                    try:
+                        with Session(engine) as db:  # type: ignore[arg-type]
+                            out = export_pbsv_bundle(db, settings, int(vid))
+                        ui.download(out)
+                        ui.notify(f"Exported {out.name}", type="positive")
+                    except ExportVideoNotFoundError as exc:
+                        ui.notify(str(exc), type="negative")
+
+                with ui.row().classes("items-center gap-2"):
+                    ui.button("Export .pbs.json", on_click=_export_json).props(
+                        "outline color=dark size=sm"
+                    ).classes("pbs-mono text-xs")
+                    ui.button("Export .pbsv Bundle", on_click=_export_bundle).props(
+                        "outline color=dark size=sm"
+                    ).classes("pbs-mono text-xs")
 
             with ui.row().classes("w-full items-start gap-5 flex-wrap lg:flex-nowrap"):
                 # Left: Video + BBox Canvas + Frame-Step Toolbar

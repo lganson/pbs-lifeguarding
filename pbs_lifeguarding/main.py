@@ -9,6 +9,7 @@ from nicegui import ui
 
 from pbs_lifeguarding import __version__
 from pbs_lifeguarding.api.consensus import router as consensus_router
+from pbs_lifeguarding.api.export import router as export_router
 from pbs_lifeguarding.api.sessions import router as sessions_router
 from pbs_lifeguarding.api.tracking import router as tracking_router
 from pbs_lifeguarding.api.transcription import router as transcription_router
@@ -29,6 +30,7 @@ def register_api_routes(target_app: FastAPI, settings: AppSettings) -> None:
     target_app.include_router(transcription_router)
     target_app.include_router(consensus_router)
     target_app.include_router(tracking_router)
+    target_app.include_router(export_router)
 
     static_dir = Path(__file__).resolve().parent / "static"
     if static_dir.exists():
