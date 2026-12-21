@@ -4,6 +4,7 @@
     allowPause: true,
     allowRewind: true,
     allowScrub: true,
+    isLocked: false,
     isRecording: false,
     maxWatchedTime: 0,
     recordingStartMs: 0,
@@ -58,15 +59,15 @@
   function drawMarkers() {
     const { video, canvas } = getElements();
     if (!video || !canvas) return;
-    const rect = video.getBoundingClientRect();
-    canvas.width = rect.width;
-    canvas.height = rect.height;
+    const cRect = canvas.getBoundingClientRect();
+    canvas.width = cRect.width;
+    canvas.height = cRect.height;
     const ctx = canvas.getContext("2d");
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
     const vRect = getRenderedVideoRect(video);
-    const relLeft = vRect.left - rect.left;
-    const relTop = vRect.top - rect.top;
+    const relLeft = vRect.left - cRect.left;
+    const relTop = vRect.top - cRect.top;
 
     for (const m of state.markers) {
       const px = relLeft + m.x_norm * vRect.width;
@@ -147,6 +148,10 @@
         updateStatus("Create/start an expert session before marking locations.");
         return;
       }
+      if (state.isLocked) {
+        updateStatus("Session is finalized and locked.");
+        return;
+      }
       const vRect = getRenderedVideoRect(video);
       if (
         ev.clientX < vRect.left ||
@@ -191,8 +196,18 @@
       state.allowPause = !!opts.allowPause;
       state.allowRewind = !!opts.allowRewind;
       state.allowScrub = !!opts.allowScrub;
+      state.isLocked = !!opts.isLocked;
       state.markers = opts.markers || [];
       wireVideoListeners();
+      drawMarkers();
+    },
+    setVideoSource(videoId) {
+      const { video } = getElements();
+      if (!video || !videoId) return;
+      video.src = `/api/videos/${videoId}/stream`;
+      video.load();
+      state.maxWatchedTime = 0;
+      state.markers = [];
       drawMarkers();
     },
     async startRecording() {

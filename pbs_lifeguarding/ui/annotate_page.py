@@ -71,6 +71,7 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                     "allowPause": state["allow_pause"],
                     "allowRewind": state["allow_rewind"],
                     "allowScrub": state["allow_scrub"],
+                    "isLocked": state["is_locked"],
                     "markers": markers_payload,
                 }
             )
@@ -96,11 +97,20 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
             with ui.column().classes("pbs-card w-full p-4 gap-3"):
                 ui.label("SESSION PROTOCOL & CONTROLS").classes("pbs-mono text-xs text-zinc-500")
                 with ui.row().classes("w-full items-center gap-4 flex-wrap"):
+
+                    def handle_video_change(e: Any) -> None:
+                        state["video_id"] = e.value
+                        if e.value is not None:
+                            ui.run_javascript(
+                                f"window.pbsAnnotator && "
+                                f"window.pbsAnnotator.setVideoSource({int(e.value)});"
+                            )
+
                     ui.select(
                         options=video_options,
                         value=state["video_id"],
                         label="Video",
-                        on_change=lambda e: state.__setitem__("video_id", e.value),
+                        on_change=handle_video_change,
                     ).classes("min-w-[240px]")
 
                     ui.input(
@@ -186,6 +196,7 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                                 with Session(engine) as db:  # type: ignore[arg-type]
                                     finalize_expert_session(db, int(state["session_id"]))
                                 state["is_locked"] = True
+                                _configure_js()
                                 session_controls.refresh()
                                 markers_sidebar.refresh()
                                 ui.notify("Session finalized & locked.", type="positive")
