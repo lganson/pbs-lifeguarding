@@ -8,6 +8,7 @@ from sqlmodel import Session, select
 
 from pbs_lifeguarding.config import AppSettings
 from pbs_lifeguarding.models import ExpertSession, Video
+from pbs_lifeguarding.providers.transcription import get_transcription_provider
 from pbs_lifeguarding.services.sessions import (
     SessionLockedError,
     create_expert_session,
@@ -16,12 +17,16 @@ from pbs_lifeguarding.services.sessions import (
     list_click_markers,
     update_click_marker,
 )
+from pbs_lifeguarding.services.transcription import (
+    MissingAudioError,
+    list_transcript_segments,
+    run_transcription_job,
+)
 from pbs_lifeguarding.ui.shell import render_shell
 
 
 def register_annotate_page(settings: AppSettings, engine: object) -> None:
     """Register the /annotate Live Expert Annotation NiceGUI page."""
-    _ = settings
 
     @ui.page("/annotate")
     def annotate_page(video_id: int | None = None, session_id: int | None = None) -> None:
@@ -152,6 +157,7 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                         state["is_locked"] = False
                         _configure_js()
                         markers_sidebar.refresh()
+                        transcript_sidebar.refresh()
                         session_controls.refresh()
                         ui.notify(f"Session #{created.id} ready.", type="positive")
 
@@ -312,6 +318,64 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                                 )
 
                     markers_sidebar()
+
+                    ui.separator()
+                    ui.label("TRANSCRIPT & ASR").classes("pbs-mono text-xs text-zinc-500")
+
+                    @ui.refreshable
+                    def transcript_sidebar() -> None:
+                        sid = state["session_id"]
+                        if sid is None:
+                            ui.label("No active session.").classes("text-xs text-zinc-500")
+                            return
+
+                        with Session(engine) as db:  # type: ignore[arg-type]
+                            sess_obj = db.get(ExpertSession, int(sid))
+                            segments = list_transcript_segments(db, int(sid))
+
+                        has_audio = bool(sess_obj and sess_obj.audio_path)
+
+                        async def _run_asr() -> None:
+                            try:
+                                provider = get_transcription_provider(settings)
+                                with Session(engine) as db:  # type: ignore[arg-type]
+                                    job = run_transcription_job(
+                                        db, session_id=int(sid), provider=provider
+                                    )
+                                if job.status == "completed":
+                                    ui.notify("Transcription completed.", type="positive")
+                                else:
+                                    ui.notify(
+                                        f"Transcription failed: {job.error_message}",
+                                        type="negative",
+                                    )
+                                transcript_sidebar.refresh()
+                            except (MissingAudioError, SessionLockedError, RuntimeError) as exc:
+                                ui.notify(str(exc), type="negative")
+
+                        ui.button("Run Transcription", on_click=_run_asr).props(
+                            "outline color=dark size=sm"
+                        ).classes("pbs-mono text-xs w-fit").set_enabled(has_audio)
+
+                        if not segments:
+                            hint = (
+                                "Click Run Transcription to align spoken commentary."
+                                if has_audio
+                                else "Record and save audio first to enable ASR."
+                            )
+                            ui.label(hint).classes("text-xs text-zinc-500")
+                            return
+
+                        for seg in segments:
+                            with ui.column().classes(
+                                "w-full p-2 border border-zinc-200 rounded-sm gap-1"
+                            ):
+                                ui.label(
+                                    f"[{seg.start_video_s:.2f}s - {seg.end_video_s:.2f}s]"
+                                ).classes("pbs-mono text-xs text-zinc-500")
+                                ui.label(seg.text).classes("text-xs text-zinc-800")
+
+                    transcript_sidebar()
 
         ui.on("pbs-click-saved", lambda _e: markers_sidebar.refresh())
         ui.timer(0.15, _configure_js, once=True)
