@@ -18,6 +18,7 @@ from pbs_lifeguarding.db import create_db_engine, init_db
 from pbs_lifeguarding.ui.annotate_page import register_annotate_page
 from pbs_lifeguarding.ui.consensus_page import register_consensus_page
 from pbs_lifeguarding.ui.shell import render_shell
+from pbs_lifeguarding.ui.tracking_page import register_tracking_page
 from pbs_lifeguarding.ui.videos_page import register_videos_page
 
 
@@ -47,6 +48,7 @@ def register_ui_pages(settings: AppSettings, engine: object) -> None:
     register_videos_page(settings, engine)
     register_annotate_page(settings, engine)
     register_consensus_page(settings, engine)
+    register_tracking_page(settings, engine)
 
     @ui.page("/")
     def dashboard_page() -> None:
@@ -100,6 +102,20 @@ def register_ui_pages(settings: AppSettings, engine: object) -> None:
                         "Krippendorff's alpha, and lock consensus."
                     ).classes("text-sm text-zinc-600")
                     ui.link("Open Consensus Review", "/consensus").classes(
+                        "pbs-mono text-xs px-3 py-2 bg-zinc-900 text-white "
+                        "rounded-sm w-fit no-underline"
+                    )
+
+                with ui.column().classes("pbs-card p-5 flex-1 min-w-[260px] gap-3"):
+                    ui.label("04 // TRACKING QC").classes("pbs-mono text-xs text-zinc-500")
+                    ui.label("Bounding-Box Tracking QC").classes(
+                        "text-base font-semibold text-zinc-900"
+                    )
+                    ui.label(
+                        "Inspect tracked bounding boxes, step frames, and queue "
+                        "click-to-correct re-propagation."
+                    ).classes("text-sm text-zinc-600")
+                    ui.link("Open Tracking QC", "/tracking").classes(
                         "pbs-mono text-xs px-3 py-2 bg-zinc-900 text-white "
                         "rounded-sm w-fit no-underline"
                     )

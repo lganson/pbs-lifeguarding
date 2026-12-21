@@ -92,8 +92,8 @@ Always align code, API routes, and SQLModel/SQLite tables with these canonical n
 | `pbs_lifeguarding/api/` | FastAPI REST routers (`videos.py`, `sessions.py`, `transcription.py`, `consensus.py`, `tracking.py`). |
 | `pbs_lifeguarding/providers/` | Pluggable AI provider protocols & backends (`transcription.py`, `consensus.py`, `grounding.py`, `tracking.py`). |
 | `pbs_lifeguarding/services/` | Domain services (`video_ingest.py`, `sessions.py`, `transcription.py`, `irr.py`, `consensus.py`, `tracking.py`). |
-| `pbs_lifeguarding/static/` | Browser-side vanilla JS helpers (`live_annotator.js` for MediaRecorder, telemetry, and click overlay). |
-| `pbs_lifeguarding/ui/` | NiceGUI UI pages (`videos_page.py`, `annotate_page.py`, `consensus_page.py`) and shared `AppShell` (`shell.py`). |
+| `pbs_lifeguarding/static/` | Browser-side vanilla JS helpers (`live_annotator.js`, `tracking_qc.js`). |
+| `pbs_lifeguarding/ui/` | NiceGUI UI pages (`videos_page.py`, `annotate_page.py`, `consensus_page.py`, `tracking_page.py`) and shared `AppShell` (`shell.py`). |
 | `tests/` | `pytest` unit and API tests with isolated temporary SQLite/storage fixtures. |
 
 ---
