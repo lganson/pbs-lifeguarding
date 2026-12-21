@@ -14,6 +14,15 @@ uv sync --python 3.12
 uv run python -m pbs_lifeguarding
 ```
 
+Optional AI extras:
+```powershell
+uv sync --python 3.12 --extra asr --extra vision
+```
+
+## Export & Unity Integration
+- Sidecar JSON (`.pbs.json` v1.0.0) and `.pbsv` ZIP bundles can be exported from `/tracking` or `/api/videos/{id}/export/json` and `/api/videos/{id}/export/bundle`.
+- Reference C# scripts for Unity `VideoPlayer` UV interpolation and eye-tracking AOI queries live in `unity/PbsLifeguarding/`.
+
 ## Verification
 
 ```powershell
