@@ -95,3 +95,17 @@ def test_videos_api_upload_list_get_and_range_stream(
     assert stream_resp.status_code == 206
     assert stream_resp.headers["content-range"].startswith("bytes 0-99/")
     assert len(stream_resp.content) == 100
+
+
+def test_upload_invalid_video_returns_400_without_orphan(
+    api_client: TestClient,
+    tmp_settings: AppSettings,
+) -> None:
+    """Uploading non-video bytes returns 400 Bad Request and leaves raw_dir clean."""
+    resp = api_client.post(
+        "/api/videos/upload",
+        files={"file": ("not_a_video.mp4", b"not-valid-mp4-data", "video/mp4")},
+        data={"normalize_cfr": "false"},
+    )
+    assert resp.status_code == 400
+    assert list(tmp_settings.raw_dir.iterdir()) == []

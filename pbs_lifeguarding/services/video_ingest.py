@@ -37,7 +37,12 @@ def compute_sha256(file_path: Path) -> str:
 
 def probe_video(file_path: Path) -> VideoMetadata:
     """Inspect video dimensions, fps, frame count, duration, and VFR status via PyAV."""
-    with av.open(str(file_path)) as container:
+    try:
+        container_ctx = av.open(str(file_path))
+    except av.error.FFmpegError as exc:
+        raise ValueError(f"Invalid or unreadable video file {file_path.name}: {exc}") from exc
+
+    with container_ctx as container:
         if not container.streams.video:
             raise ValueError(f"No video stream found in {file_path}")
         stream = container.streams.video[0]
@@ -122,21 +127,29 @@ def ingest_video(
     if existing is not None:
         return existing, False
 
+    meta = probe_video(source_path)
+
     suffix = Path(original_filename).suffix.lower() or ".mp4"
     raw_dest = settings.raw_dir / f"{sha256}{suffix}"
+    created_raw = False
     if not raw_dest.exists():
         shutil.copy2(source_path, raw_dest)
+        created_raw = True
 
-    meta = probe_video(raw_dest)
     processed_path_str: str | None = None
     is_cfr_normalized = False
 
-    if normalize_cfr or meta.is_vfr:
-        cfr_dest = settings.processed_dir / f"{sha256}_cfr.mp4"
-        normalize_to_cfr(raw_dest, cfr_dest, target_fps=meta.fps)
-        meta = probe_video(cfr_dest)
-        processed_path_str = str(cfr_dest)
-        is_cfr_normalized = True
+    try:
+        if normalize_cfr or meta.is_vfr:
+            cfr_dest = settings.processed_dir / f"{sha256}_cfr.mp4"
+            normalize_to_cfr(raw_dest, cfr_dest, target_fps=meta.fps)
+            meta = probe_video(cfr_dest)
+            processed_path_str = str(cfr_dest)
+            is_cfr_normalized = True
+    except Exception:
+        if created_raw:
+            raw_dest.unlink(missing_ok=True)
+        raise
 
     video = Video(
         filename=original_filename,

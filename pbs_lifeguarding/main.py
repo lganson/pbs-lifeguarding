@@ -30,7 +30,6 @@ def register_ui_pages(settings: AppSettings, engine: object) -> None:
     register_videos_page(settings, engine)
 
     @ui.page("/")
-    @ui.page("/")
     def dashboard_page() -> None:
         render_shell("/")
         with ui.column().classes("w-full max-w-7xl mx-auto px-6 py-8 gap-6"):
