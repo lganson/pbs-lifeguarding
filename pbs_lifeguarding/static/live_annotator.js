@@ -14,6 +14,7 @@
     audioChunks: [],
     audioStream: null,
     audioCtx: null,
+    meterNodes: null,
     meterRaf: null,
     recognition: null,
     speechFatalError: false,
@@ -73,29 +74,43 @@
     if (!AudioCtx || !stream) return;
     try {
       const ctx = new AudioCtx();
-      if (ctx.state === "suspended") {
-        ctx.resume().catch(() => {});
-      }
+      const resumeCtx = () => {
+        if (ctx.state === "suspended") {
+          ctx.resume().catch(() => {});
+        }
+      };
+      resumeCtx();
+      window.addEventListener("pointerdown", resumeCtx, { passive: true });
+      window.addEventListener("keydown", resumeCtx, { passive: true });
+
       const source = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
+      const zeroGain = ctx.createGain();
+      zeroGain.gain.value = 0;
+
       source.connect(analyser);
-      const data = new Uint8Array(analyser.frequencyBinCount);
+      analyser.connect(zeroGain);
+      zeroGain.connect(ctx.destination);
+
+      const data = new Float32Array(analyser.fftSize);
       state.audioCtx = ctx;
+      state.meterNodes = { source, analyser, zeroGain, resumeCtx };
 
       const tick = () => {
         if (!state.isRecording || state.audioCtx !== ctx) return;
-        analyser.getByteTimeDomainData(data);
+        resumeCtx();
+        analyser.getFloatTimeDomainData(data);
         let peak = 0;
         for (let i = 0; i < data.length; i++) {
-          const v = Math.abs(data[i] - 128) / 128;
+          const v = Math.abs(data[i]);
           if (v > peak) peak = v;
         }
-        const pct = Math.min(100, Math.round(peak * 220));
+        const pct = Math.min(100, Math.round(peak * 300));
         const { micLevelBar } = getElements();
         if (micLevelBar) {
           micLevelBar.style.width = `${pct}%`;
-          micLevelBar.style.backgroundColor = pct > 15 ? "#16a34a" : "#a1a1aa";
+          micLevelBar.style.backgroundColor = pct > 10 ? "#16a34a" : "#a1a1aa";
         }
         state.meterRaf = requestAnimationFrame(tick);
       };
@@ -109,6 +124,19 @@
     if (state.meterRaf) {
       cancelAnimationFrame(state.meterRaf);
       state.meterRaf = null;
+    }
+    if (state.meterNodes) {
+      const { source, analyser, zeroGain, resumeCtx } = state.meterNodes;
+      window.removeEventListener("pointerdown", resumeCtx);
+      window.removeEventListener("keydown", resumeCtx);
+      try {
+        source.disconnect();
+        analyser.disconnect();
+        zeroGain.disconnect();
+      } catch (_err) {
+        // Ignore disconnect errors
+      }
+      state.meterNodes = null;
     }
     if (state.audioCtx) {
       state.audioCtx.close().catch(() => {});
