@@ -176,6 +176,41 @@ def list_transcript_segments(db: Session, session_id: int) -> list[TranscriptSeg
     )
 
 
+def append_transcript_segment(
+    db: Session,
+    *,
+    session_id: int,
+    start_video_s: float,
+    end_video_s: float,
+    start_rec_ms: int,
+    end_rec_ms: int,
+    text: str,
+) -> TranscriptSegment:
+    """Append a single live-captured TranscriptSegment to an unlocked session."""
+    expert_session = db.get(ExpertSession, session_id)
+    if expert_session is None:
+        raise SessionNotFoundError(f"ExpertSession {session_id} not found")
+    if expert_session.is_locked:
+        raise SessionLockedError(f"ExpertSession {session_id} is finalized and locked")
+
+    cleaned = text.strip()
+    if not cleaned:
+        raise ValueError("Transcript segment text cannot be empty")
+
+    segment = TranscriptSegment(
+        session_id=session_id,
+        start_video_s=max(0.0, start_video_s),
+        end_video_s=max(max(0.0, start_video_s), end_video_s),
+        start_rec_ms=max(0, start_rec_ms),
+        end_rec_ms=max(max(0, start_rec_ms), end_rec_ms),
+        text=cleaned,
+    )
+    db.add(segment)
+    db.commit()
+    db.refresh(segment)
+    return segment
+
+
 def list_processing_jobs(db: Session, target_id: str | None = None) -> list[ProcessingJob]:
     """List ProcessingJobs newest first, optionally filtered by target_id."""
     stmt = select(ProcessingJob).order_by(ProcessingJob.id.desc())  # type: ignore[union-attr]
