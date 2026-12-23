@@ -19,6 +19,11 @@ from pbs_lifeguarding.services.consensus import (
     split_canonical_event,
     update_canonical_event,
 )
+from pbs_lifeguarding.services.sessions import (
+    SessionLockedError,
+    SessionNotFoundError,
+    delete_expert_session,
+)
 from pbs_lifeguarding.ui.shell import render_shell
 
 
@@ -125,9 +130,11 @@ def register_consensus_page(settings: AppSettings, engine: object) -> None:
                         )
                     else:
                         for lane in timelines:
+                            lane_sid = int(lane["session_id"])
+                            lane_locked = bool(lane.get("is_locked", False))
                             with ui.row().classes("w-full items-center gap-3"):
-                                ui.label(str(lane["expert_name"])).classes(
-                                    "pbs-mono text-xs w-32 truncate text-zinc-800"
+                                ui.label(f"#{lane_sid} {lane['expert_name']}").classes(
+                                    "pbs-mono text-xs w-40 truncate text-zinc-800"
                                 )
                                 bars_html = ""
                                 for seg in lane["segments"]:
@@ -166,6 +173,32 @@ def register_consensus_page(settings: AppSettings, engine: object) -> None:
                                     f'border-radius:2px;overflow:hidden;">{bars_html}</div>',
                                     sanitize=False,
                                 ).classes("flex-1")
+
+                                if lane_locked:
+                                    ui.label("LOCKED").classes(
+                                        "pbs-mono text-[10px] px-1.5 py-0.5 "
+                                        "bg-zinc-900 text-amber-300"
+                                    )
+
+                                async def _remove_session(
+                                    _e: Any,
+                                    target_sid: int = lane_sid,
+                                    name: str = str(lane["expert_name"]),
+                                ) -> None:
+                                    try:
+                                        with Session(engine) as db:  # type: ignore[arg-type]
+                                            delete_expert_session(db, settings, target_sid)
+                                        consensus_body.refresh()
+                                        ui.notify(
+                                            f"Removed expert session #{target_sid} ({name}).",
+                                            type="positive",
+                                        )
+                                    except (SessionNotFoundError, SessionLockedError) as exc:
+                                        ui.notify(str(exc), type="negative")
+
+                                ui.button("Remove", on_click=_remove_session).props(
+                                    "flat dense size=sm color=negative"
+                                ).classes("pbs-mono text-xs").set_enabled(not lane_locked)
 
                 # Canonical Events Review List
                 with ui.column().classes("pbs-card w-full p-4 gap-3"):

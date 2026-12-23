@@ -16,6 +16,7 @@ from pbs_lifeguarding.services.sessions import (
     add_playback_events,
     create_expert_session,
     delete_click_marker,
+    delete_expert_session,
     finalize_expert_session,
     list_click_markers,
     save_session_audio,
@@ -212,3 +213,17 @@ def finalize_session(session_id: int, request: Request) -> ExpertSession:
             return finalize_expert_session(db, session_id)
         except SessionNotFoundError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.delete("/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
+def remove_session(session_id: int, request: Request) -> Response:
+    """Delete an unlocked ExpertSession and its associated markers, telemetry, and audio."""
+    settings = _get_settings(request)
+    with Session(_get_engine(request)) as db:
+        try:
+            delete_expert_session(db, settings, session_id)
+        except SessionNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except SessionLockedError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

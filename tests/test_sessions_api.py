@@ -151,3 +151,74 @@ def test_session_lifecycle_clicks_telemetry_audio_and_lock(
     assert locked_patch.status_code == 409
     locked_del = api_client.delete(f"/api/sessions/{session_id}/clicks/{click_id}")
     assert locked_del.status_code == 409
+
+
+def test_delete_expert_session_cascades_and_respects_lock(
+    api_client: TestClient,
+    tmp_settings: AppSettings,
+    synthetic_mp4: Path,
+) -> None:
+    """DELETE /api/sessions/{id} removes unlocked session + children, rejects locked with 409."""
+    video_id = _upload_sample_video(api_client, synthetic_mp4)
+
+    unlocked = api_client.post(
+        "/api/sessions",
+        json={"video_id": video_id, "expert_name": "accidental_expert"},
+    ).json()
+    u_id = unlocked["id"]
+
+    # Add click, telemetry, transcript, and audio
+    assert (
+        api_client.post(
+            f"/api/sessions/{u_id}/clicks",
+            json={"x_norm": 0.2, "y_norm": 0.3, "video_time_s": 0.1, "recording_ms": 100},
+        ).status_code
+        == 201
+    )
+    assert (
+        api_client.post(
+            f"/api/sessions/{u_id}/telemetry",
+            json={"events": [{"recording_ms": 0, "video_time_s": 0.0, "state": "playing"}]},
+        ).status_code
+        == 201
+    )
+    assert (
+        api_client.post(
+            f"/api/sessions/{u_id}/transcripts",
+            json={
+                "start_video_s": 0.1,
+                "end_video_s": 0.2,
+                "start_rec_ms": 100,
+                "end_rec_ms": 200,
+                "text": "test utterance",
+            },
+        ).status_code
+        == 201
+    )
+    audio_resp = api_client.post(
+        f"/api/sessions/{u_id}/audio",
+        files={"file": ("accidental.webm", b"fake-audio", "audio/webm")},
+    )
+    assert audio_resp.status_code == 200
+    audio_path = Path(audio_resp.json()["audio_path"])
+    assert audio_path.exists()
+
+    # Delete unlocked session -> 204 and audio removed
+    assert api_client.delete(f"/api/sessions/{u_id}").status_code == 204
+    assert not audio_path.exists()
+    sessions = api_client.get(f"/api/sessions?video_id={video_id}").json()
+    assert all(s["id"] != u_id for s in sessions)
+
+    # Missing session -> 404
+    assert api_client.delete("/api/sessions/99999").status_code == 404
+
+    # Locked session -> 409 and remains intact
+    locked = api_client.post(
+        "/api/sessions",
+        json={"video_id": video_id, "expert_name": "locked_expert"},
+    ).json()
+    l_id = locked["id"]
+    assert api_client.post(f"/api/sessions/{l_id}/finalize").status_code == 200
+    assert api_client.delete(f"/api/sessions/{l_id}").status_code == 409
+    sessions_after = api_client.get(f"/api/sessions?video_id={video_id}").json()
+    assert any(s["id"] == l_id for s in sessions_after)

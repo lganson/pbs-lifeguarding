@@ -173,6 +173,7 @@ def get_video_consensus_summary(db: Session, video_id: int) -> dict[str, object]
             {
                 "session_id": sess.id,
                 "expert_name": sess.expert_name,
+                "is_locked": sess.is_locked,
                 "segments": [s.model_dump() for s in segs],
                 "clicks": [c.model_dump() for c in clicks],
             }
