@@ -242,13 +242,24 @@ def merge_canonical_events(
         raise ValueError("Cannot merge events from different videos")
 
     total_experts = max(e.total_experts for e in events)
-    expert_count = min(total_experts, max(e.expert_count for e in events))
+    merged_start = min(e.start_time_s for e in events)
+    merged_end = max(e.end_time_s for e in events)
+    _, mentions, _ = _collect_video_mentions(db, events[0].video_id)
+    overlapping_experts = {
+        m.expert_name
+        for m in mentions
+        if m.start_time_s <= merged_end + 1.0 and m.end_time_s >= merged_start - 1.0
+    }
+    if overlapping_experts:
+        expert_count = min(total_experts, len(overlapping_experts))
+    else:
+        expert_count = min(total_experts, sum(e.expert_count for e in events))
     merged = CanonicalEvent(
         video_id=events[0].video_id,
         canonical_label=(canonical_label or events[0].canonical_label).strip(),
         category=events[0].category,
-        start_time_s=min(e.start_time_s for e in events),
-        end_time_s=max(e.end_time_s for e in events),
+        start_time_s=merged_start,
+        end_time_s=merged_end,
         expert_count=expert_count,
         total_experts=total_experts,
         agreement_score=round(min(1.0, expert_count / max(1, total_experts)), 4),

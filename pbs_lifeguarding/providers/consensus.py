@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import difflib
 import json
 import re
 from collections.abc import Sequence
@@ -21,11 +22,13 @@ _STOPWORDS = {
     "in",
     "is",
     "near",
+    "now",
     "of",
     "on",
     "or",
     "the",
     "to",
+    "we",
     "with",
 }
 
@@ -68,9 +71,36 @@ class ConsensusProvider(Protocol):
         ...
 
 
-def _tokenize(text: str) -> set[str]:
-    tokens = {t for t in re.findall(r"[a-z0-9]+", text.lower()) if t not in _STOPWORDS}
-    return tokens
+def _tokenize(text: str) -> list[str]:
+    return [t for t in re.findall(r"[a-z0-9]+", text.lower()) if t not in _STOPWORDS]
+
+
+def _stem(token: str) -> str:
+    for suffix in ("ing", "es", "ed", "s"):
+        if len(token) >= len(suffix) + 3 and token.endswith(suffix):
+            return token[: -len(suffix)]
+    return token
+
+
+def _texts_similar(text_a: str, text_b: str) -> bool:
+    tokens_a = _tokenize(text_a)
+    tokens_b = _tokenize(text_b)
+    if not tokens_a or not tokens_b:
+        return True
+
+    stems_a = {_stem(t) for t in tokens_a}
+    stems_b = {_stem(t) for t in tokens_b}
+    if stems_a & stems_b:
+        return True
+
+    compact_a = "".join(tokens_a)
+    compact_b = "".join(tokens_b)
+    if any(len(s) >= 3 and s in compact_b for s in stems_a):
+        return True
+    if any(len(s) >= 3 and s in compact_a for s in stems_b):
+        return True
+
+    return difflib.SequenceMatcher(None, compact_a, compact_b).ratio() >= 0.48
 
 
 def _infer_category(text: str) -> str:
@@ -103,7 +133,6 @@ class HeuristicConsensusProvider:
         clusters: list[list[ExpertMention]] = []
 
         for mention in ordered:
-            m_tokens = _tokenize(mention.text)
             placed = False
             for cluster in clusters:
                 c_start = min(c.start_time_s for c in cluster)
@@ -114,8 +143,7 @@ class HeuristicConsensusProvider:
                 )
                 if not overlaps_time:
                     continue
-                c_tokens = set().union(*(_tokenize(c.text) for c in cluster))
-                if not m_tokens or not c_tokens or (m_tokens & c_tokens):
+                if any(_texts_similar(mention.text, c.text) for c in cluster):
                     cluster.append(mention)
                     placed = True
                     break

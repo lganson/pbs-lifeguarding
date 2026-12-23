@@ -72,6 +72,50 @@ def test_heuristic_consensus_provider_clusters_overlapping_mentions() -> None:
     assert first.end_time_s == 15.0
 
 
+def test_heuristic_consensus_clusters_stems_compounds_and_fuzzy_matches() -> None:
+    """Overlapping mentions with stemmed/compound wording cluster together."""
+    mentions = [
+        ExpertMention(
+            session_id=1,
+            expert_name="exp_01",
+            start_time_s=11.01,
+            end_time_s=12.73,
+            text="Now the tool head is homing.",
+        ),
+        ExpertMention(
+            session_id=2,
+            expert_name="exp_02",
+            start_time_s=11.25,
+            end_time_s=12.25,
+            text="Toolhead homes",
+        ),
+        ExpertMention(
+            session_id=1,
+            expert_name="exp_01",
+            start_time_s=17.0,
+            end_time_s=18.0,
+            text="Select file",
+        ),
+        ExpertMention(
+            session_id=2,
+            expert_name="exp_02",
+            start_time_s=27.16,
+            end_time_s=28.70,
+            text="We are selecting a file.",
+        ),
+    ]
+    provider = HeuristicConsensusProvider(time_gap_s=4.0)
+    proposals = provider.cluster_mentions(mentions, total_experts=2)
+    assert len(proposals) == 3
+
+    homing = proposals[0]
+    assert homing.expert_count == 2
+    assert homing.total_experts == 2
+    assert homing.agreement_score == 1.0
+    assert homing.start_time_s == 11.01
+    assert homing.end_time_s == 12.73
+
+
 def test_consensus_api_run_review_merge_split_lock(
     api_client: TestClient,
     db_session: Session,
