@@ -270,3 +270,72 @@ def test_append_live_transcript_segment_api(
         },
     )
     assert locked_resp.status_code == 409
+
+
+def test_transcribe_live_audio_chunk_endpoint(
+    api_client: TestClient,
+    synthetic_mp4: Path,
+) -> None:
+    """POST /api/sessions/{id}/transcribe-chunk aligns chunk ASR and enforces guards."""
+    with synthetic_mp4.open("rb") as f:
+        vid_resp = api_client.post(
+            "/api/videos/upload",
+            files={"file": ("chunk_clip.mp4", f, "video/mp4")},
+            data={"normalize_cfr": "false"},
+        )
+    assert vid_resp.status_code == 201
+    video_id = vid_resp.json()["id"]
+
+    s_resp = api_client.post(
+        "/api/sessions",
+        json={"video_id": video_id, "expert_name": "expert_chunk"},
+    )
+    assert s_resp.status_code == 201
+    s_id = s_resp.json()["id"]
+
+    # Unknown session -> 404
+    assert (
+        api_client.post(
+            "/api/sessions/99999/transcribe-chunk",
+            files={"file": ("chunk.webm", b"fake-chunk", "audio/webm")},
+            data={"start_video_s": "10.0", "end_video_s": "15.0", "start_rec_ms": "10000"},
+        ).status_code
+        == 404
+    )
+
+    # Provider missing dependency (RuntimeError) -> 503
+    class _UnavailableProvider:
+        def transcribe(self, audio_path: Path) -> list[RawTranscriptSegment]:
+            _ = audio_path
+            raise RuntimeError("faster-whisper is not installed.")
+
+    api_client.app.state.transcription_provider = _UnavailableProvider()  # type: ignore[union-attr]
+    unavail_resp = api_client.post(
+        f"/api/sessions/{s_id}/transcribe-chunk",
+        files={"file": ("chunk.webm", b"fake-chunk", "audio/webm")},
+        data={"start_video_s": "10.0", "end_video_s": "15.0", "start_rec_ms": "10000"},
+    )
+    assert unavail_resp.status_code == 503
+
+    # Valid chunk with MockTranscriptionProvider -> 201
+    api_client.app.state.transcription_provider = MockTranscriptionProvider()  # type: ignore[union-attr]
+    ok_resp = api_client.post(
+        f"/api/sessions/{s_id}/transcribe-chunk",
+        files={"file": ("chunk.webm", b"fake-chunk", "audio/webm")},
+        data={"start_video_s": "10.0", "end_video_s": "15.0", "start_rec_ms": "10000"},
+    )
+    assert ok_resp.status_code == 201
+    segs = ok_resp.json()
+    assert len(segs) >= 1
+    assert segs[0]["start_video_s"] >= 10.0
+
+    # Locked session -> 409
+    assert api_client.post(f"/api/sessions/{s_id}/finalize").status_code == 200
+    assert (
+        api_client.post(
+            f"/api/sessions/{s_id}/transcribe-chunk",
+            files={"file": ("chunk.webm", b"fake-chunk", "audio/webm")},
+            data={"start_video_s": "15.0", "end_video_s": "20.0", "start_rec_ms": "15000"},
+        ).status_code
+        == 409
+    )
