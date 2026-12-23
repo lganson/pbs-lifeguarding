@@ -50,7 +50,7 @@ class FasterWhisperTranscriptionProvider:
 
     def transcribe(self, audio_path: Path) -> list[RawTranscriptSegment]:
         try:
-            from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+            from faster_whisper import WhisperModel
         except ImportError as exc:
             raise RuntimeError(
                 "faster-whisper is not installed. Run `uv sync --extra asr` to enable local ASR."

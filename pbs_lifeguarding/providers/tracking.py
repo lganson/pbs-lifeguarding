@@ -174,7 +174,7 @@ class Sam2TrackingProvider:
         sample_fps: float = 10.0,
     ) -> list[TrackedFrameBox]:
         try:
-            import sam2  # type: ignore[import-not-found]  # noqa: F401
+            import sam2  # noqa: F401
         except ImportError as exc:
             raise RuntimeError(
                 f"{self.model_name} requires `sam2` installed with local GPU checkpoints."
