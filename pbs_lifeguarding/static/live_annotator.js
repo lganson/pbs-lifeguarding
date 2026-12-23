@@ -84,11 +84,16 @@
       });
       if (resp.ok) {
         const saved = await resp.json();
-        state.transcriptSegments[state.transcriptSegments.length - 1] = saved;
+        const idx = state.transcriptSegments.indexOf(optimistic);
+        if (idx !== -1) {
+          state.transcriptSegments[idx] = saved;
+        }
         renderLiveTranscript(state.transcriptSegments);
         if (typeof window.emitEvent === "function") {
           window.emitEvent("pbs-transcript-saved", saved);
         }
+      } else {
+        console.warn("Failed to persist live transcript segment:", resp.status);
       }
     } catch (err) {
       console.error("Failed to persist live transcript segment", err);
