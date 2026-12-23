@@ -17,7 +17,12 @@
     meterRaf: null,
     recognition: null,
     speechFatalError: false,
+    speechRetryCount: 0,
+    lastSpeechError: null,
     speechRestartTimer: null,
+    chunkFallbackActive: false,
+    chunkRecorder: null,
+    chunkStopTimer: null,
     utteranceStartRecMs: null,
     utteranceStartVideoS: null,
     markers: [],
@@ -68,6 +73,9 @@
     if (!AudioCtx || !stream) return;
     try {
       const ctx = new AudioCtx();
+      if (ctx.state === "suspended") {
+        ctx.resume().catch(() => {});
+      }
       const source = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
@@ -185,12 +193,113 @@
     }
   }
 
+  function stopChunkFallback() {
+    state.chunkFallbackActive = false;
+    if (state.chunkStopTimer) {
+      clearTimeout(state.chunkStopTimer);
+      state.chunkStopTimer = null;
+    }
+    if (state.chunkRecorder && state.chunkRecorder.state !== "inactive") {
+      try {
+        state.chunkRecorder.stop();
+      } catch (_err) {
+        // Ignore stop errors
+      }
+    }
+    state.chunkRecorder = null;
+  }
+
+  function recordNextChunk() {
+    if (
+      !state.chunkFallbackActive ||
+      !state.isRecording ||
+      !state.sessionId ||
+      !state.audioStream ||
+      !window.MediaRecorder
+    ) {
+      return;
+    }
+    const { video } = getElements();
+    const startVideoS = Number(((video && video.currentTime) || 0).toFixed(3));
+    const startRecMs = getRecordingMs();
+    const chunkParts = [];
+    const chunkRec = new MediaRecorder(state.audioStream);
+    state.chunkRecorder = chunkRec;
+
+    chunkRec.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) chunkParts.push(e.data);
+    };
+
+    chunkRec.onstop = async () => {
+      if (state.chunkRecorder === chunkRec) state.chunkRecorder = null;
+      if (!state.chunkFallbackActive || !state.sessionId) return;
+      const { video: v } = getElements();
+      const endVideoS = Number(((v && v.currentTime) || startVideoS).toFixed(3));
+      const blob = new Blob(chunkParts, { type: "audio/webm" });
+      if (blob.size > 0) {
+        const fd = new FormData();
+        fd.append("file", blob, "chunk.webm");
+        fd.append("start_video_s", String(startVideoS));
+        fd.append("end_video_s", String(Math.max(startVideoS, endVideoS)));
+        fd.append("start_rec_ms", String(startRecMs));
+        try {
+          const resp = await fetch(`/api/sessions/${state.sessionId}/transcribe-chunk`, {
+            method: "POST",
+            body: fd,
+          });
+          if (resp.status === 503) {
+            stopChunkFallback();
+            setInterimTranscript(
+              "Browser speech dropped & local Whisper is not installed (run `uv sync --extra asr`). Full audio is still recording."
+            );
+            return;
+          }
+          if (resp.ok) {
+            const newSegs = await resp.json();
+            if (Array.isArray(newSegs) && newSegs.length > 0) {
+              state.transcriptSegments.push(...newSegs);
+              renderLiveTranscript(state.transcriptSegments);
+              if (typeof window.emitEvent === "function") {
+                window.emitEvent("pbs-transcript-saved", newSegs[newSegs.length - 1]);
+              }
+            }
+          }
+        } catch (err) {
+          console.warn("Chunked ASR fallback error:", err);
+        }
+      }
+      if (state.chunkFallbackActive && state.isRecording) {
+        recordNextChunk();
+      }
+    };
+
+    chunkRec.start();
+    state.chunkStopTimer = setTimeout(() => {
+      if (chunkRec.state !== "inactive") {
+        try {
+          chunkRec.stop();
+        } catch (_err) {
+          // Ignore stop errors
+        }
+      }
+    }, 5000);
+  }
+
+  function startChunkFallback() {
+    if (state.chunkFallbackActive || !state.isRecording || !state.sessionId || !state.audioStream) {
+      return;
+    }
+    state.chunkFallbackActive = true;
+    recordNextChunk();
+  }
+
   function startSpeechRecognition() {
     const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRec) {
       setInterimTranscript(
-        "Live speech preview unavailable in this browser; full audio is still recorded for ASR."
+        "Browser speech preview unavailable; using local chunked ASR fallback if enabled."
       );
+      startChunkFallback();
       return;
     }
     const rec = new SpeechRec();
@@ -198,6 +307,7 @@
     rec.interimResults = true;
     rec.lang = "en-US";
     state.speechFatalError = false;
+    state.lastSpeechError = null;
     state.utteranceStartRecMs = null;
     state.utteranceStartVideoS = null;
 
@@ -214,6 +324,8 @@
     };
 
     rec.onresult = (event) => {
+      state.speechRetryCount = 0;
+      state.lastSpeechError = null;
       const { video } = getElements();
       const nowVideoS = Number(((video && video.currentTime) || 0).toFixed(3));
       const nowRecMs = getRecordingMs();
@@ -254,37 +366,44 @@
       }
       if (errCode === "not-allowed" || errCode === "service-not-allowed") {
         state.speechFatalError = true;
-        setInterimTranscript("Speech recognition blocked; full audio is still recorded for ASR.");
-        return;
-      }
-      if (errCode === "network") {
-        state.speechFatalError = true;
-        setInterimTranscript(
-          "Live browser speech unavailable (network error — Chrome/Edge cloud speech blocked or offline). Full audio is still recording for local ASR."
-        );
+        setInterimTranscript("Speech recognition blocked; trying local chunked ASR fallback...");
+        startChunkFallback();
         return;
       }
       if (errCode === "audio-capture") {
         state.speechFatalError = true;
         setInterimTranscript(
-          "No microphone signal detected by SpeechRecognition. Check selected mic & Windows mic privacy settings."
+          "No mic signal detected by SpeechRecognition. Check selected mic & Chrome mic permissions."
         );
         return;
       }
-      setInterimTranscript(`Speech recognition error: ${errCode}`);
+      state.lastSpeechError = errCode;
+      state.speechRetryCount += 1;
+      if (state.speechRetryCount >= 3) {
+        state.speechFatalError = true;
+        setInterimTranscript(
+          `Speech recognition dropped (${errCode} after 3 retries); switching to local chunked ASR fallback...`
+        );
+        startChunkFallback();
+      } else {
+        setInterimTranscript(
+          `Speech hiccup (${errCode}) — reconnecting (${state.speechRetryCount}/3)...`
+        );
+      }
     };
 
     rec.onend = () => {
-      if (state.isRecording && !state.speechFatalError && state.recognition === rec) {
+      if (state.recognition !== rec) return;
+      state.recognition = null;
+      if (state.isRecording && !state.speechFatalError) {
+        const delayMs = state.lastSpeechError
+          ? 1000 * Math.pow(2, Math.max(0, state.speechRetryCount - 1))
+          : 300;
         state.speechRestartTimer = setTimeout(() => {
-          if (state.isRecording && !state.speechFatalError && state.recognition === rec) {
-            try {
-              rec.start();
-            } catch (_err) {
-              // Ignore restart race if already stopping
-            }
+          if (state.isRecording && !state.speechFatalError) {
+            startSpeechRecognition();
           }
-        }, 250);
+        }, delayMs);
       }
     };
 
@@ -304,6 +423,9 @@
       state.speechRestartTimer = null;
     }
     state.speechFatalError = false;
+    state.speechRetryCount = 0;
+    state.lastSpeechError = null;
+    stopChunkFallback();
     if (state.recognition) {
       const rec = state.recognition;
       state.recognition = null;
@@ -517,6 +639,25 @@
           const selectedId = micSelect && micSelect.value ? micSelect.value : undefined;
           const audioConstraint = selectedId ? { deviceId: { exact: selectedId } } : true;
           state.audioStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
+          const track = state.audioStream.getAudioTracks()[0];
+          if (track) {
+            track.onended = () => {
+              if (state.isRecording) {
+                updateStatus("MIC DISCONNECTED — TELEMETRY ONLY");
+                setInterimTranscript("Microphone disconnected mid-session.");
+              }
+            };
+            track.onmute = () => {
+              if (state.isRecording) {
+                setInterimTranscript("Microphone muted by OS/browser.");
+              }
+            };
+            track.onunmute = () => {
+              if (state.isRecording) {
+                setInterimTranscript("Microphone unmuted.");
+              }
+            };
+          }
           populateMicDevices();
           startMicMeter(state.audioStream);
           state.audioChunks = [];
@@ -527,8 +668,11 @@
           state.mediaRecorder.start(1000);
           updateStatus("RECORDING MIC + TELEMETRY");
         } catch (err) {
+          const errName = (err && err.name) || "Error";
+          const errMsg = (err && err.message) || String(err);
           console.warn("Mic unavailable, continuing with telemetry only:", err);
-          updateStatus("RECORDING TELEMETRY (NO MIC)");
+          updateStatus(`NO MIC (${errName})`);
+          setInterimTranscript(`Mic error (${errName}): ${errMsg}`);
         }
       } else {
         updateStatus("RECORDING TELEMETRY (NO MIC API)");
@@ -595,6 +739,16 @@
     setMarkers(markers) {
       state.markers = markers || [];
       drawMarkers();
+    },
+    restartSpeech() {
+      if (!state.isRecording) {
+        setInterimTranscript("Start recording before restarting speech.");
+        return;
+      }
+      stopSpeechRecognition();
+      setTimeout(() => {
+        if (state.isRecording) startSpeechRecognition();
+      }, 100);
     },
   };
 })();

@@ -211,6 +211,56 @@ def append_transcript_segment(
     return segment
 
 
+def transcribe_audio_chunk(
+    db: Session,
+    *,
+    session_id: int,
+    audio_path: Path,
+    provider: TranscriptionProvider,
+    start_video_s: float,
+    end_video_s: float,
+    start_rec_ms: int,
+) -> list[TranscriptSegment]:
+    """Transcribe a short live audio chunk and persist aligned segments."""
+    expert_session = db.get(ExpertSession, session_id)
+    if expert_session is None:
+        raise SessionNotFoundError(f"ExpertSession {session_id} not found")
+    if expert_session.is_locked:
+        raise SessionLockedError(f"ExpertSession {session_id} is finalized and locked")
+
+    raw_segments = provider.transcribe(audio_path)
+    if not raw_segments:
+        return []
+
+    created: list[TranscriptSegment] = []
+    safe_start_v = max(0.0, start_video_s)
+    safe_end_v = max(safe_start_v, end_video_s)
+    for seg in raw_segments:
+        text = seg.text.strip()
+        if not text:
+            continue
+        seg_start_v = round(safe_start_v + (seg.start_rec_ms / 1000.0), 3)
+        seg_end_v = round(
+            max(seg_start_v, min(safe_end_v + 5.0, safe_start_v + (seg.end_rec_ms / 1000.0))), 3
+        )
+        row = TranscriptSegment(
+            session_id=session_id,
+            start_video_s=seg_start_v,
+            end_video_s=seg_end_v,
+            start_rec_ms=max(0, start_rec_ms + seg.start_rec_ms),
+            end_rec_ms=max(0, start_rec_ms + seg.end_rec_ms),
+            text=text,
+        )
+        db.add(row)
+        created.append(row)
+
+    if created:
+        db.commit()
+        for row in created:
+            db.refresh(row)
+    return created
+
+
 def list_processing_jobs(db: Session, target_id: str | None = None) -> list[ProcessingJob]:
     """List ProcessingJobs newest first, optionally filtered by target_id."""
     stmt = select(ProcessingJob).order_by(ProcessingJob.id.desc())  # type: ignore[union-attr]

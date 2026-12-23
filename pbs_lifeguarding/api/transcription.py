@@ -1,6 +1,19 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, status
+import shutil
+import tempfile
+from pathlib import Path
+
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    UploadFile,
+    status,
+)
 from pydantic import BaseModel, Field, field_validator
 from sqlmodel import Session
 
@@ -18,6 +31,7 @@ from pbs_lifeguarding.services.transcription import (
     execute_transcription_job,
     list_processing_jobs,
     list_transcript_segments,
+    transcribe_audio_chunk,
 )
 
 router = APIRouter(tags=["transcription"])
@@ -140,6 +154,49 @@ def post_live_transcript(
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.post(
+    "/api/sessions/{session_id}/transcribe-chunk",
+    response_model=list[TranscriptSegment],
+    status_code=status.HTTP_201_CREATED,
+)
+def post_transcribe_chunk(
+    session_id: int,
+    request: Request,
+    file: UploadFile = File(...),  # noqa: B008
+    start_video_s: float = Form(0.0),  # noqa: B008
+    end_video_s: float = Form(0.0),  # noqa: B008
+    start_rec_ms: int = Form(0),  # noqa: B008
+) -> list[TranscriptSegment]:
+    """Transcribe a short live audio chunk via configured ASR provider."""
+    provider = _resolve_provider(request)
+    suffix = Path(file.filename or "chunk.webm").suffix or ".webm"
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+        tmp_path = Path(tmp.name)
+        shutil.copyfileobj(file.file, tmp)
+
+    try:
+        with Session(_get_engine(request)) as db:
+            return transcribe_audio_chunk(
+                db,
+                session_id=session_id,
+                audio_path=tmp_path,
+                provider=provider,
+                start_video_s=start_video_s,
+                end_video_s=end_video_s,
+                start_rec_ms=start_rec_ms,
+            )
+    except SessionNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except SessionLockedError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 @router.get("/api/jobs", response_model=list[ProcessingJob])
