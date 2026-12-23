@@ -413,12 +413,30 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                             return
 
                         for seg in segments:
-                            with ui.column().classes(
-                                "w-full p-2 border border-zinc-200 rounded-sm gap-1"
+                            with (
+                                ui.column()
+                                .classes(
+                                    "w-full p-2 border border-zinc-200 rounded-sm gap-1 "
+                                    "cursor-pointer hover:bg-zinc-50"
+                                )
+                                .on(
+                                    "click",
+                                    lambda _e, t=seg.start_video_s: ui.run_javascript(
+                                        f"window.pbsAnnotator && window.pbsAnnotator.jumpTo({t});"
+                                    ),
+                                )
                             ):
-                                ui.label(
-                                    f"[{seg.start_video_s:.2f}s - {seg.end_video_s:.2f}s]"
-                                ).classes("pbs-mono text-xs text-zinc-500")
+                                with ui.row().classes("w-full items-center justify-between"):
+                                    ui.label(
+                                        f"[{seg.start_video_s:.2f}s - {seg.end_video_s:.2f}s]"
+                                    ).classes("pbs-mono text-xs text-zinc-500")
+                                    ui.button(
+                                        "Jump",
+                                        on_click=lambda _e, t=seg.start_video_s: ui.run_javascript(
+                                            f"window.pbsAnnotator && "
+                                            f"window.pbsAnnotator.jumpTo({t});"
+                                        ),
+                                    ).props("flat dense size=sm").classes("pbs-mono text-xs")
                                 ui.label(seg.text).classes("text-xs text-zinc-800")
 
                     transcript_sidebar()
