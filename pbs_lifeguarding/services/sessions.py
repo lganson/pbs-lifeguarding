@@ -5,13 +5,14 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import BinaryIO
 
-from sqlmodel import Session, select
+from sqlmodel import Session, delete, select
 
 from pbs_lifeguarding.config import AppSettings
 from pbs_lifeguarding.models import (
     ClickMarker,
     ExpertSession,
     PlaybackEvent,
+    TranscriptSegment,
     Video,
     utcnow,
 )
@@ -224,3 +225,16 @@ def finalize_expert_session(db: Session, session_id: int) -> ExpertSession:
         db.commit()
         db.refresh(expert_session)
     return expert_session
+
+
+def delete_expert_session(db: Session, settings: AppSettings, session_id: int) -> None:
+    """Delete an unlocked ExpertSession, its child records, and its audio folder."""
+    expert_session = _require_unlocked_session(db, session_id)
+    db.exec(delete(ClickMarker).where(ClickMarker.session_id == session_id))  # type: ignore[arg-type]
+    db.exec(delete(PlaybackEvent).where(PlaybackEvent.session_id == session_id))  # type: ignore[arg-type]
+    db.exec(delete(TranscriptSegment).where(TranscriptSegment.session_id == session_id))  # type: ignore[arg-type]
+    db.delete(expert_session)
+    db.commit()
+    session_dir = settings.sessions_dir / str(session_id)
+    if session_dir.exists():
+        shutil.rmtree(session_dir, ignore_errors=True)
