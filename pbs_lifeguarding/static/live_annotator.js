@@ -20,10 +20,9 @@
     speechRetryCount: 0,
     lastSpeechError: null,
     speechRestartTimer: null,
-    chunkFallbackTimer: null,
-    chunkStartIndex: 0,
-    chunkStartVideoS: 0,
-    chunkStartRecMs: 0,
+    chunkFallbackActive: false,
+    chunkRecorder: null,
+    chunkStopTimer: null,
     utteranceStartRecMs: null,
     utteranceStartVideoS: null,
     markers: [],
@@ -195,69 +194,103 @@
   }
 
   function stopChunkFallback() {
-    if (state.chunkFallbackTimer) {
-      clearInterval(state.chunkFallbackTimer);
-      state.chunkFallbackTimer = null;
+    state.chunkFallbackActive = false;
+    if (state.chunkStopTimer) {
+      clearTimeout(state.chunkStopTimer);
+      state.chunkStopTimer = null;
     }
+    if (state.chunkRecorder && state.chunkRecorder.state !== "inactive") {
+      try {
+        state.chunkRecorder.stop();
+      } catch (_err) {
+        // Ignore stop errors
+      }
+    }
+    state.chunkRecorder = null;
+  }
+
+  function recordNextChunk() {
+    if (
+      !state.chunkFallbackActive ||
+      !state.isRecording ||
+      !state.sessionId ||
+      !state.audioStream ||
+      !window.MediaRecorder
+    ) {
+      return;
+    }
+    const { video } = getElements();
+    const startVideoS = Number(((video && video.currentTime) || 0).toFixed(3));
+    const startRecMs = getRecordingMs();
+    const chunkParts = [];
+    const chunkRec = new MediaRecorder(state.audioStream);
+    state.chunkRecorder = chunkRec;
+
+    chunkRec.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) chunkParts.push(e.data);
+    };
+
+    chunkRec.onstop = async () => {
+      if (state.chunkRecorder === chunkRec) state.chunkRecorder = null;
+      if (!state.chunkFallbackActive || !state.sessionId) return;
+      const { video: v } = getElements();
+      const endVideoS = Number(((v && v.currentTime) || startVideoS).toFixed(3));
+      const blob = new Blob(chunkParts, { type: "audio/webm" });
+      if (blob.size > 0) {
+        const fd = new FormData();
+        fd.append("file", blob, "chunk.webm");
+        fd.append("start_video_s", String(startVideoS));
+        fd.append("end_video_s", String(Math.max(startVideoS, endVideoS)));
+        fd.append("start_rec_ms", String(startRecMs));
+        try {
+          const resp = await fetch(`/api/sessions/${state.sessionId}/transcribe-chunk`, {
+            method: "POST",
+            body: fd,
+          });
+          if (resp.status === 503) {
+            stopChunkFallback();
+            setInterimTranscript(
+              "Browser speech dropped & local Whisper is not installed (run `uv sync --extra asr`). Full audio is still recording."
+            );
+            return;
+          }
+          if (resp.ok) {
+            const newSegs = await resp.json();
+            if (Array.isArray(newSegs) && newSegs.length > 0) {
+              state.transcriptSegments.push(...newSegs);
+              renderLiveTranscript(state.transcriptSegments);
+              if (typeof window.emitEvent === "function") {
+                window.emitEvent("pbs-transcript-saved", newSegs[newSegs.length - 1]);
+              }
+            }
+          }
+        } catch (err) {
+          console.warn("Chunked ASR fallback error:", err);
+        }
+      }
+      if (state.chunkFallbackActive && state.isRecording) {
+        recordNextChunk();
+      }
+    };
+
+    chunkRec.start();
+    state.chunkStopTimer = setTimeout(() => {
+      if (chunkRec.state !== "inactive") {
+        try {
+          chunkRec.stop();
+        } catch (_err) {
+          // Ignore stop errors
+        }
+      }
+    }, 5000);
   }
 
   function startChunkFallback() {
-    if (state.chunkFallbackTimer || !state.isRecording || !state.sessionId) return;
-    const { video } = getElements();
-    state.chunkStartIndex = state.audioChunks.length;
-    state.chunkStartVideoS = Number(((video && video.currentTime) || 0).toFixed(3));
-    state.chunkStartRecMs = getRecordingMs();
-
-    state.chunkFallbackTimer = setInterval(async () => {
-      if (!state.isRecording || !state.sessionId) {
-        stopChunkFallback();
-        return;
-      }
-      if (state.audioChunks.length <= state.chunkStartIndex) return;
-      const slice = state.audioChunks.slice(state.chunkStartIndex);
-      state.chunkStartIndex = state.audioChunks.length;
-      const { video: v } = getElements();
-      const endVideoS = Number(((v && v.currentTime) || state.chunkStartVideoS).toFixed(3));
-      const startVideoS = state.chunkStartVideoS;
-      const startRecMs = state.chunkStartRecMs;
-      state.chunkStartVideoS = endVideoS;
-      state.chunkStartRecMs = getRecordingMs();
-
-      const blob = new Blob(slice, { type: "audio/webm" });
-      if (blob.size === 0) return;
-
-      const fd = new FormData();
-      fd.append("file", blob, "chunk.webm");
-      fd.append("start_video_s", String(startVideoS));
-      fd.append("end_video_s", String(Math.max(startVideoS, endVideoS)));
-      fd.append("start_rec_ms", String(startRecMs));
-
-      try {
-        const resp = await fetch(`/api/sessions/${state.sessionId}/transcribe-chunk`, {
-          method: "POST",
-          body: fd,
-        });
-        if (resp.status === 503) {
-          stopChunkFallback();
-          setInterimTranscript(
-            "Browser speech dropped & local Whisper is not installed (run `uv sync --extra asr`). Full audio is still recording."
-          );
-          return;
-        }
-        if (resp.ok) {
-          const newSegs = await resp.json();
-          if (Array.isArray(newSegs) && newSegs.length > 0) {
-            state.transcriptSegments.push(...newSegs);
-            renderLiveTranscript(state.transcriptSegments);
-            if (typeof window.emitEvent === "function") {
-              window.emitEvent("pbs-transcript-saved", newSegs[newSegs.length - 1]);
-            }
-          }
-        }
-      } catch (err) {
-        console.warn("Chunked ASR fallback error:", err);
-      }
-    }, 5000);
+    if (state.chunkFallbackActive || !state.isRecording || !state.sessionId || !state.audioStream) {
+      return;
+    }
+    state.chunkFallbackActive = true;
+    recordNextChunk();
   }
 
   function startSpeechRecognition() {
