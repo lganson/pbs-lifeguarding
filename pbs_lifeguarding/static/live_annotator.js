@@ -129,11 +129,16 @@
     }
     for (const seg of state.transcriptSegments) {
       const row = document.createElement("div");
-      row.className = "text-xs text-zinc-800 leading-relaxed";
+      row.className =
+        "text-xs text-zinc-800 leading-relaxed cursor-pointer hover:bg-zinc-200/70 rounded px-1.5 py-0.5";
+      const startSec = typeof seg.start_video_s === "number" ? seg.start_video_s : 0;
+      row.title = `Jump video to ${startSec.toFixed(1)}s`;
+      row.addEventListener("click", () => {
+        if (window.pbsAnnotator) window.pbsAnnotator.jumpTo(startSec);
+      });
       const ts = document.createElement("span");
       ts.className = "pbs-mono text-zinc-500 mr-2";
-      const tVal = typeof seg.start_video_s === "number" ? seg.start_video_s.toFixed(1) : "0.0";
-      ts.textContent = `[${tVal}s]`;
+      ts.textContent = `[${startSec.toFixed(1)}s]`;
       const body = document.createElement("span");
       body.textContent = seg.text || "";
       row.appendChild(ts);

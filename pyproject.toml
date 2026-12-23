@@ -53,5 +53,15 @@ warn_unused_ignores = true
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["imageio_ffmpeg"]
+module = [
+    "imageio_ffmpeg",
+    "torch",
+    "torch.*",
+    "transformers",
+    "transformers.*",
+    "sam2",
+    "sam2.*",
+    "faster_whisper",
+    "faster_whisper.*",
+]
 ignore_missing_imports = true

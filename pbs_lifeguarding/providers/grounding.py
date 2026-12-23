@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from pbs_lifeguarding.config import AppSettings
 
@@ -61,8 +61,8 @@ class Florence2GroundingProvider:
     ) -> GroundingBox:
         try:
             import av
-            import torch  # type: ignore[import-not-found]
-            from transformers import AutoModelForCausalLM, AutoProcessor  # type: ignore[import-not-found]
+            import torch
+            from transformers import AutoModelForCausalLM, AutoProcessor
         except ImportError as exc:
             raise RuntimeError(
                 "Vision dependencies not installed. Run `uv sync --extra vision`."
@@ -78,10 +78,10 @@ class Florence2GroundingProvider:
                 raise ValueError(f"Frame {frame_idx} not found in {video_path}")
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        processor = AutoProcessor.from_pretrained(self.model_id, trust_remote_code=True)
-        model = AutoModelForCausalLM.from_pretrained(self.model_id, trust_remote_code=True).to(
-            device
-        )
+        processor_cls: Any = AutoProcessor
+        model_cls: Any = AutoModelForCausalLM
+        processor = processor_cls.from_pretrained(self.model_id, trust_remote_code=True)
+        model = model_cls.from_pretrained(self.model_id, trust_remote_code=True).to(device)
         task_prompt = "<CAPTION_TO_PHRASE_GROUNDING>"
         inputs = processor(
             text=f"{task_prompt}{text_prompt}",
