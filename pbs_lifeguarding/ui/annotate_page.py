@@ -58,6 +58,7 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
         def _configure_js() -> None:
             sid = state["session_id"]
             markers_payload: list[dict[str, Any]] = []
+            transcript_payload: list[dict[str, Any]] = []
             if sid is not None:
                 with Session(engine) as db:  # type: ignore[arg-type]
                     markers_payload = [
@@ -70,6 +71,15 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                         }
                         for m in list_click_markers(db, sid)
                     ]
+                    transcript_payload = [
+                        {
+                            "id": s.id,
+                            "start_video_s": s.start_video_s,
+                            "end_video_s": s.end_video_s,
+                            "text": s.text,
+                        }
+                        for s in list_transcript_segments(db, sid)
+                    ]
             opts = json.dumps(
                 {
                     "sessionId": sid,
@@ -78,6 +88,7 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                     "allowScrub": state["allow_scrub"],
                     "isLocked": state["is_locked"],
                     "markers": markers_payload,
+                    "transcriptSegments": transcript_payload,
                 }
             )
             ui.run_javascript(f"window.pbsAnnotator && window.pbsAnnotator.configure({opts});")
@@ -244,6 +255,30 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                         sanitize=False,
                     ).classes("w-full")
 
+                    with ui.column().classes(
+                        "w-full p-3 border border-zinc-200 rounded-sm bg-zinc-50 gap-1.5"
+                    ):
+                        with ui.row().classes(
+                            "w-full items-center justify-between flex-wrap gap-2"
+                        ):
+                            ui.label("LIVE TRANSCRIPT").classes(
+                                "pbs-mono text-xs font-semibold text-zinc-700"
+                            )
+                            ui.label(
+                                "Browser speech-to-text preview; full audio saved for local ASR"
+                            ).classes("pbs-mono text-[11px] text-zinc-500")
+                        ui.html(
+                            '<div id="pbs-live-transcript" '
+                            'style="max-height:140px;overflow-y:auto;display:flex;'
+                            'flex-direction:column;gap:4px;">'
+                            '<div class="text-xs text-zinc-500">'
+                            "Spoken commentary will appear here live while recording..."
+                            "</div></div>"
+                            '<div id="pbs-live-interim" '
+                            'class="text-xs italic text-zinc-500 min-h-[16px] pt-1"></div>',
+                            sanitize=False,
+                        ).classes("w-full")
+
                 with ui.column().classes("pbs-card w-full lg:w-[380px] p-4 gap-3"):
                     ui.label("CLICK MARKERS & REFINEMENT").classes("pbs-mono text-xs text-zinc-500")
 
@@ -378,4 +413,6 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                     transcript_sidebar()
 
         ui.on("pbs-click-saved", lambda _e: markers_sidebar.refresh())
+        ui.on("pbs-transcript-saved", lambda _e: transcript_sidebar.refresh())
+        ui.on("pbs-audio-saved", lambda _e: transcript_sidebar.refresh())
         ui.timer(0.15, _configure_js, once=True)

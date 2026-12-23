@@ -13,7 +13,11 @@
     mediaRecorder: null,
     audioChunks: [],
     audioStream: null,
+    recognition: null,
+    utteranceStartRecMs: null,
+    utteranceStartVideoS: null,
     markers: [],
+    transcriptSegments: [],
   };
 
   function getElements() {
@@ -21,7 +25,159 @@
       video: document.getElementById("pbs-video"),
       canvas: document.getElementById("pbs-overlay-canvas"),
       status: document.getElementById("pbs-live-status"),
+      transcriptFeed: document.getElementById("pbs-live-transcript"),
+      transcriptInterim: document.getElementById("pbs-live-interim"),
     };
+  }
+
+  function setInterimTranscript(text) {
+    const { transcriptInterim } = getElements();
+    if (transcriptInterim) transcriptInterim.textContent = text || "";
+  }
+
+  function renderLiveTranscript(segments) {
+    state.transcriptSegments = segments || [];
+    const { transcriptFeed } = getElements();
+    if (!transcriptFeed) return;
+    transcriptFeed.innerHTML = "";
+    if (state.transcriptSegments.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "text-xs text-zinc-500";
+      empty.textContent = "Spoken commentary will appear here live while recording...";
+      transcriptFeed.appendChild(empty);
+      return;
+    }
+    for (const seg of state.transcriptSegments) {
+      const row = document.createElement("div");
+      row.className = "text-xs text-zinc-800 leading-relaxed";
+      const ts = document.createElement("span");
+      ts.className = "pbs-mono text-zinc-500 mr-2";
+      const tVal = typeof seg.start_video_s === "number" ? seg.start_video_s.toFixed(1) : "0.0";
+      ts.textContent = `[${tVal}s]`;
+      const body = document.createElement("span");
+      body.textContent = seg.text || "";
+      row.appendChild(ts);
+      row.appendChild(body);
+      transcriptFeed.appendChild(row);
+    }
+    transcriptFeed.scrollTop = transcriptFeed.scrollHeight;
+  }
+
+  async function saveFinalUtterance(text, startVideoS, endVideoS, startRecMs, endRecMs) {
+    const cleaned = (text || "").trim();
+    if (!cleaned || !state.sessionId) return;
+    const optimistic = {
+      start_video_s: startVideoS,
+      end_video_s: endVideoS,
+      start_rec_ms: startRecMs,
+      end_rec_ms: endRecMs,
+      text: cleaned,
+    };
+    state.transcriptSegments.push(optimistic);
+    renderLiveTranscript(state.transcriptSegments);
+
+    try {
+      const resp = await fetch(`/api/sessions/${state.sessionId}/transcripts`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(optimistic),
+      });
+      if (resp.ok) {
+        const saved = await resp.json();
+        state.transcriptSegments[state.transcriptSegments.length - 1] = saved;
+        renderLiveTranscript(state.transcriptSegments);
+        if (typeof window.emitEvent === "function") {
+          window.emitEvent("pbs-transcript-saved", saved);
+        }
+      }
+    } catch (err) {
+      console.error("Failed to persist live transcript segment", err);
+    }
+  }
+
+  function startSpeechRecognition() {
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      setInterimTranscript(
+        "Live speech preview unavailable in this browser; full audio is still recorded for ASR."
+      );
+      return;
+    }
+    const rec = new SpeechRec();
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.lang = "en-US";
+    state.utteranceStartRecMs = null;
+    state.utteranceStartVideoS = null;
+
+    rec.onresult = (event) => {
+      const { video } = getElements();
+      const nowVideoS = Number(((video && video.currentTime) || 0).toFixed(3));
+      const nowRecMs = getRecordingMs();
+      if (state.utteranceStartRecMs === null) {
+        state.utteranceStartRecMs = nowRecMs;
+        state.utteranceStartVideoS = nowVideoS;
+      }
+
+      let interimText = "";
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const res = event.results[i];
+        const transcript = (res[0] && res[0].transcript) || "";
+        if (res.isFinal) {
+          const sVideo = state.utteranceStartVideoS ?? nowVideoS;
+          const sRec = state.utteranceStartRecMs ?? nowRecMs;
+          state.utteranceStartRecMs = null;
+          state.utteranceStartVideoS = null;
+          saveFinalUtterance(
+            transcript,
+            sVideo,
+            Math.max(sVideo, nowVideoS),
+            sRec,
+            Math.max(sRec, nowRecMs)
+          );
+        } else {
+          interimText += transcript;
+        }
+      }
+      setInterimTranscript(interimText.trim());
+    };
+
+    rec.onerror = (event) => {
+      if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+        setInterimTranscript("Speech recognition blocked; full audio is still recorded for ASR.");
+      }
+    };
+
+    rec.onend = () => {
+      if (state.isRecording && state.recognition === rec) {
+        try {
+          rec.start();
+        } catch (_err) {
+          // Ignore restart race if already stopping
+        }
+      }
+    };
+
+    state.recognition = rec;
+    try {
+      rec.start();
+      setInterimTranscript("Listening...");
+    } catch (err) {
+      console.warn("SpeechRecognition start failed:", err);
+    }
+  }
+
+  function stopSpeechRecognition() {
+    if (state.recognition) {
+      const rec = state.recognition;
+      state.recognition = null;
+      try {
+        rec.stop();
+      } catch (_err) {
+        // Ignore stop errors
+      }
+    }
+    setInterimTranscript("");
   }
 
   function getRecordingMs() {
@@ -198,6 +354,7 @@
       state.allowScrub = !!opts.allowScrub;
       state.isLocked = !!opts.isLocked;
       state.markers = opts.markers || [];
+      renderLiveTranscript(opts.transcriptSegments || []);
       wireVideoListeners();
       drawMarkers();
     },
@@ -208,6 +365,7 @@
       video.load();
       state.maxWatchedTime = 0;
       state.markers = [];
+      renderLiveTranscript([]);
       drawMarkers();
     },
     async startRecording() {
@@ -216,6 +374,7 @@
       state.isRecording = true;
       state.recordingStartMs = performance.now();
       state.maxWatchedTime = video ? video.currentTime || 0 : 0;
+      startSpeechRecognition();
 
       if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder) {
         try {
@@ -249,6 +408,7 @@
     async stopRecording() {
       const { video } = getElements();
       state.isRecording = false;
+      stopSpeechRecognition();
       if (video && !video.paused) video.pause();
       if (state.telemetryTimer) {
         clearInterval(state.telemetryTimer);
@@ -265,7 +425,13 @@
         if (blob.size > 0 && state.sessionId) {
           const fd = new FormData();
           fd.append("file", blob, "session_audio.webm");
-          await fetch(`/api/sessions/${state.sessionId}/audio`, { method: "POST", body: fd });
+          const audioResp = await fetch(`/api/sessions/${state.sessionId}/audio`, {
+            method: "POST",
+            body: fd,
+          });
+          if (audioResp.ok && typeof window.emitEvent === "function") {
+            window.emitEvent("pbs-audio-saved", { session_id: state.sessionId });
+          }
         }
       }
       if (state.audioStream) {
