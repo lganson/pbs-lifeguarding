@@ -264,9 +264,20 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                             ui.label("LIVE TRANSCRIPT").classes(
                                 "pbs-mono text-xs font-semibold text-zinc-700"
                             )
-                            ui.label(
-                                "Browser speech-to-text preview; full audio saved for local ASR"
-                            ).classes("pbs-mono text-[11px] text-zinc-500")
+                            ui.html(
+                                '<div style="display:flex;align-items:center;gap:8px;">'
+                                '<select id="pbs-mic-select" class="pbs-mono text-[11px]" '
+                                'style="border:1px solid #d4d4d8;border-radius:2px;'
+                                'padding:2px 6px;background:#fff;max-width:200px;">'
+                                '<option value="">Default Microphone</option></select>'
+                                '<span class="pbs-mono text-[11px] text-zinc-500">MIC</span>'
+                                '<div style="width:64px;height:8px;background:#e4e4e7;'
+                                'border:1px solid #d4d4d8;border-radius:1px;overflow:hidden;">'
+                                '<div id="pbs-mic-level-bar" '
+                                'style="width:0%;height:100%;background:#a1a1aa;'
+                                'transition:width 60ms linear;"></div></div></div>',
+                                sanitize=False,
+                            )
                         ui.html(
                             '<div id="pbs-live-transcript" '
                             'style="max-height:140px;overflow-y:auto;display:flex;'
