@@ -11,7 +11,7 @@ from pbs_lifeguarding.models import (
     TranscriptSegment,
     Video,
 )
-from pbs_lifeguarding.providers.consensus import ConsensusProvider, ExpertMention
+from pbs_lifeguarding.providers.consensus import ConsensusProvider, ExpertMention, _texts_similar
 from pbs_lifeguarding.services.irr import build_time_binned_matrix, compute_krippendorff_alpha
 
 
@@ -93,7 +93,7 @@ def generate_consensus_events(
         raise VideoMissingError(f"Video {video_id} not found")
 
     sessions, mentions, _ = _collect_video_mentions(db, video_id)
-    total_experts = max(1, len({s.expert_name for s in sessions}))
+    total_experts = max(1, len(sessions))
 
     # Preserve locked events; replace unlocked events
     db.exec(
@@ -138,7 +138,7 @@ def get_video_consensus_summary(db: Session, video_id: int) -> dict[str, object]
     if video is None:
         raise VideoMissingError(f"Video {video_id} not found")
 
-    sessions, _, expert_intervals = _collect_video_mentions(db, video_id)
+    sessions, mentions, expert_intervals = _collect_video_mentions(db, video_id)
     matrix = build_time_binned_matrix(
         expert_intervals, duration_s=max(1.0, video.duration_s), bin_size_s=2.0
     )
@@ -153,6 +153,7 @@ def get_video_consensus_summary(db: Session, video_id: int) -> dict[str, object]
     )
 
     timelines: list[dict[str, object]] = []
+    all_clicks: list[tuple[ClickMarker, int, str]] = []
     for sess in sessions:
         assert sess.id is not None
         segs = list(
@@ -169,6 +170,8 @@ def get_video_consensus_summary(db: Session, video_id: int) -> dict[str, object]
                 .order_by(ClickMarker.video_time_s)  # type: ignore[arg-type]
             ).all()
         )
+        for c in clicks:
+            all_clicks.append((c, sess.id, sess.expert_name))
         timelines.append(
             {
                 "session_id": sess.id,
@@ -179,6 +182,81 @@ def get_video_consensus_summary(db: Session, video_id: int) -> dict[str, object]
             }
         )
 
+    enriched_events: list[dict[str, object]] = []
+    for ev in events:
+        ev_dict: dict[str, object] = ev.model_dump()
+        matching_mentions = sorted(
+            (
+                m
+                for m in mentions
+                if m.start_time_s <= ev.end_time_s + 2.0 and m.end_time_s >= ev.start_time_s - 2.0
+            ),
+            key=lambda m: (m.start_time_s, m.session_id),
+        )
+        contrib = [
+            {
+                "session_id": m.session_id,
+                "expert_name": m.expert_name,
+                "start_time_s": m.start_time_s,
+                "end_time_s": m.end_time_s,
+                "text": m.text,
+            }
+            for m in matching_mentions
+        ]
+
+        matching_clicks = sorted(
+            (
+                (c, sid, ename)
+                for c, sid, ename in all_clicks
+                if (ev.start_time_s - 3.0) <= c.video_time_s <= (ev.end_time_s + 3.0)
+            ),
+            key=lambda item: item[0].video_time_s,
+        )
+        nearby_clicks = [
+            {
+                "id": c.id,
+                "session_id": sid,
+                "expert_name": ename,
+                "video_time_s": c.video_time_s,
+                "x_norm": c.x_norm,
+                "y_norm": c.y_norm,
+                "note": c.note,
+            }
+            for c, sid, ename in matching_clicks
+        ]
+
+        mean_click_pos: dict[str, object] | None = None
+        if matching_clicks:
+            mean_x = sum(c.x_norm for c, _, _ in matching_clicks) / len(matching_clicks)
+            mean_y = sum(c.y_norm for c, _, _ in matching_clicks) / len(matching_clicks)
+            mean_click_pos = {
+                "x_norm": round(mean_x, 4),
+                "y_norm": round(mean_y, 4),
+                "count": len(matching_clicks),
+            }
+
+        overlap_ids: list[int] = []
+        for other in events:
+            if other.id is None or other.id == ev.id:
+                continue
+            direct_overlap = (
+                other.start_time_s <= ev.end_time_s + 2.0
+                and other.end_time_s >= ev.start_time_s - 2.0
+            )
+            near_similar = (
+                other.start_time_s <= ev.end_time_s + 10.0
+                and other.end_time_s >= ev.start_time_s - 10.0
+                and _texts_similar(ev.canonical_label, other.canonical_label)
+            )
+            if direct_overlap or near_similar:
+                overlap_ids.append(other.id)
+
+        ev_dict["contributing_mentions"] = contrib
+        ev_dict["nearby_clicks"] = nearby_clicks
+        ev_dict["mean_click_pos"] = mean_click_pos
+        ev_dict["overlap_candidate_ids"] = sorted(overlap_ids)
+        enriched_events.append(ev_dict)
+
     return {
         "video": video.model_dump(),
         "study_metrics": {
@@ -186,7 +264,7 @@ def get_video_consensus_summary(db: Session, video_id: int) -> dict[str, object]
             "krippendorff_alpha": alpha,
             "bin_size_s": 2.0,
         },
-        "events": [e.model_dump() for e in events],
+        "events": enriched_events,
         "expert_timelines": timelines,
     }
 
@@ -246,13 +324,13 @@ def merge_canonical_events(
     merged_start = min(e.start_time_s for e in events)
     merged_end = max(e.end_time_s for e in events)
     _, mentions, _ = _collect_video_mentions(db, events[0].video_id)
-    overlapping_experts = {
-        m.expert_name
+    overlapping_sessions = {
+        m.session_id
         for m in mentions
         if m.start_time_s <= merged_end + 1.0 and m.end_time_s >= merged_start - 1.0
     }
-    if overlapping_experts:
-        expert_count = min(total_experts, len(overlapping_experts))
+    if overlapping_sessions:
+        expert_count = min(total_experts, len(overlapping_sessions))
     else:
         expert_count = min(total_experts, sum(e.expert_count for e in events))
     merged = CanonicalEvent(

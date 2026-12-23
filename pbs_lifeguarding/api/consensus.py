@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Request, Response, status
+from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field
 from sqlmodel import Session
 
@@ -48,17 +48,21 @@ def _get_engine(request: Request):  # type: ignore[no-untyped-def]
     return request.app.state.engine
 
 
-def _resolve_provider(request: Request) -> ConsensusProvider:
+def _resolve_provider(request: Request, *, time_gap_s: float = 4.0) -> ConsensusProvider:
     injected: ConsensusProvider | None = getattr(request.app.state, "consensus_provider", None)
     if injected is not None:
         return injected
-    return get_consensus_provider(_get_settings(request))
+    return get_consensus_provider(_get_settings(request), time_gap_s=time_gap_s)
 
 
 @router.post("/api/videos/{video_id}/consensus/run")
-def run_consensus(video_id: int, request: Request) -> dict[str, object]:
+def run_consensus(
+    video_id: int,
+    request: Request,
+    time_gap_s: float = Query(default=4.0, ge=0.0, le=60.0),
+) -> dict[str, object]:
     """Run consensus clustering across all expert sessions for a video."""
-    provider = _resolve_provider(request)
+    provider = _resolve_provider(request, time_gap_s=time_gap_s)
     with Session(_get_engine(request)) as db:
         try:
             generate_consensus_events(db, video_id=video_id, provider=provider)

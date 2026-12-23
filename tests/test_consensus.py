@@ -223,3 +223,141 @@ def test_consensus_api_run_review_merge_split_lock(
     assert rerun_resp.status_code == 200
     locked_ids = [e["id"] for e in rerun_resp.json()["events"] if e["is_locked"]]
     assert merged_id in locked_ids
+
+
+def test_heuristic_consensus_clusters_same_name_sessions_and_simultaneous_events() -> None:
+    """Simultaneous cross-session mentions cluster even with same expert_name or different words."""
+    mentions = [
+        ExpertMention(
+            session_id=1,
+            expert_name="expert_01",
+            start_time_s=48.89,
+            end_time_s=50.11,
+            text="The print is starting.",
+        ),
+        ExpertMention(
+            session_id=2,
+            expert_name="expert_01",
+            start_time_s=49.10,
+            end_time_s=49.98,
+            text="The plotter is drawing.",
+        ),
+        # Same-session different wording within 1.5s should NOT falsely merge
+        ExpertMention(
+            session_id=1,
+            expert_name="expert_01",
+            start_time_s=70.0,
+            end_time_s=71.0,
+            text="Print canceled.",
+        ),
+        ExpertMention(
+            session_id=1,
+            expert_name="expert_01",
+            start_time_s=71.2,
+            end_time_s=72.0,
+            text="Laser fan turns off.",
+        ),
+    ]
+    provider = HeuristicConsensusProvider(time_gap_s=4.0, direct_overlap_s=1.5)
+    proposals = provider.cluster_mentions(mentions, total_experts=2)
+    assert len(proposals) == 3
+
+    first = proposals[0]
+    assert first.expert_count == 2
+    assert first.total_experts == 2
+    assert first.agreement_score == 1.0
+    assert first.start_time_s == 48.89
+    assert first.end_time_s == 50.11
+
+
+def test_consensus_summary_includes_mentions_clicks_and_overlap_candidates(
+    api_client: TestClient,
+    synthetic_mp4: Path,
+) -> None:
+    """Consensus summary enriches events with mentions, clicks, mean pos, and overlap candidates."""
+    with synthetic_mp4.open("rb") as f:
+        vid_resp = api_client.post(
+            "/api/videos/upload",
+            files={"file": ("enriched_consensus.mp4", f, "video/mp4")},
+            data={"normalize_cfr": "false"},
+        )
+    assert vid_resp.status_code == 201
+    video_id = vid_resp.json()["id"]
+
+    engine = api_client.app.state.engine  # type: ignore[union-attr]
+    with Session(engine) as db:
+        from pbs_lifeguarding.models import ClickMarker
+
+        s1 = ExpertSession(video_id=video_id, expert_name="expert_01")
+        s2 = ExpertSession(video_id=video_id, expert_name="expert_01")
+        db.add_all([s1, s2])
+        db.commit()
+        db.refresh(s1)
+        db.refresh(s2)
+        assert s1.id is not None and s2.id is not None
+        db.add_all(
+            [
+                TranscriptSegment(
+                    session_id=s1.id,
+                    start_video_s=17.0,
+                    end_video_s=18.0,
+                    start_rec_ms=17000,
+                    end_rec_ms=18000,
+                    text="Select file",
+                ),
+                TranscriptSegment(
+                    session_id=s2.id,
+                    start_video_s=26.0,
+                    end_video_s=27.0,
+                    start_rec_ms=26000,
+                    end_rec_ms=27000,
+                    text="Selecting a file.",
+                ),
+                ClickMarker(
+                    session_id=s1.id,
+                    x_norm=0.60,
+                    y_norm=0.40,
+                    video_time_s=17.5,
+                    recording_ms=17500,
+                    note="file button",
+                ),
+                ClickMarker(
+                    session_id=s2.id,
+                    x_norm=0.64,
+                    y_norm=0.44,
+                    video_time_s=26.5,
+                    recording_ms=26500,
+                    note="",
+                ),
+            ]
+        )
+        db.commit()
+
+    # Default time_gap_s=4.0 -> 2 separate events, but overlap_candidate_ids links them
+    run_resp = api_client.post(f"/api/videos/{video_id}/consensus/run")
+    assert run_resp.status_code == 200
+    summary = run_resp.json()
+    assert summary["study_metrics"]["num_experts"] == 2
+    events = summary["events"]
+    assert len(events) == 2
+
+    ev0, ev1 = events[0], events[1]
+    assert ev0["total_experts"] == 2
+    assert len(ev0["contributing_mentions"]) == 1
+    assert ev0["contributing_mentions"][0]["text"] == "Select file"
+    assert len(ev0["nearby_clicks"]) == 1
+    assert ev0["mean_click_pos"] == {"x_norm": 0.6, "y_norm": 0.4, "count": 1}
+    assert ev1["id"] in ev0["overlap_candidate_ids"]
+    assert ev0["id"] in ev1["overlap_candidate_ids"]
+
+    # Widened time_gap_s=12.0 -> merges both into 1 event with 2/2 agreement
+    wide_resp = api_client.post(f"/api/videos/{video_id}/consensus/run?time_gap_s=12.0")
+    assert wide_resp.status_code == 200
+    wide_events = wide_resp.json()["events"]
+    assert len(wide_events) == 1
+    merged_ev = wide_events[0]
+    assert merged_ev["expert_count"] == 2
+    assert merged_ev["total_experts"] == 2
+    assert merged_ev["agreement_score"] == 1.0
+    assert len(merged_ev["contributing_mentions"]) == 2
+    assert merged_ev["mean_click_pos"] == {"x_norm": 0.62, "y_norm": 0.42, "count": 2}
