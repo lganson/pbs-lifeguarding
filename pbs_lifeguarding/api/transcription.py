@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, status
+from pydantic import BaseModel, Field, field_validator
 from sqlmodel import Session
 
 from pbs_lifeguarding.config import AppSettings
@@ -12,6 +13,7 @@ from pbs_lifeguarding.providers.transcription import (
 from pbs_lifeguarding.services.sessions import SessionLockedError, SessionNotFoundError
 from pbs_lifeguarding.services.transcription import (
     MissingAudioError,
+    append_transcript_segment,
     create_transcription_job,
     execute_transcription_job,
     list_processing_jobs,
@@ -19,6 +21,22 @@ from pbs_lifeguarding.services.transcription import (
 )
 
 router = APIRouter(tags=["transcription"])
+
+
+class LiveTranscriptCreateRequest(BaseModel):
+    start_video_s: float = Field(ge=0.0)
+    end_video_s: float = Field(ge=0.0)
+    start_rec_ms: int = Field(ge=0)
+    end_rec_ms: int = Field(ge=0)
+    text: str
+
+    @field_validator("text")
+    @classmethod
+    def _validate_non_empty_text(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Transcript text cannot be empty")
+        return cleaned
 
 
 def _get_settings(request: Request) -> AppSettings:
@@ -92,6 +110,36 @@ def get_session_transcripts(session_id: int, request: Request) -> list[Transcrip
     """Retrieve aligned transcript segments for a session."""
     with Session(_get_engine(request)) as db:
         return list_transcript_segments(db, session_id)
+
+
+@router.post(
+    "/api/sessions/{session_id}/transcripts",
+    response_model=TranscriptSegment,
+    status_code=status.HTTP_201_CREATED,
+)
+def post_live_transcript(
+    session_id: int,
+    payload: LiveTranscriptCreateRequest,
+    request: Request,
+) -> TranscriptSegment:
+    """Append a finalized live-speech transcript segment to an unlocked session."""
+    with Session(_get_engine(request)) as db:
+        try:
+            return append_transcript_segment(
+                db,
+                session_id=session_id,
+                start_video_s=payload.start_video_s,
+                end_video_s=payload.end_video_s,
+                start_rec_ms=payload.start_rec_ms,
+                end_rec_ms=payload.end_rec_ms,
+                text=payload.text,
+            )
+        except SessionNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except SessionLockedError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
 @router.get("/api/jobs", response_model=list[ProcessingJob])

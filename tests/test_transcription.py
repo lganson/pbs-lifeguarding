@@ -187,3 +187,86 @@ def test_transcription_api_endpoints_and_lock_guards(
     assert api_client.post(f"/api/sessions/{s_id}/finalize").status_code == 200
     locked_resp = api_client.post(f"/api/sessions/{s_id}/transcribe?sync=true")
     assert locked_resp.status_code == 409
+
+
+def test_append_live_transcript_segment_api(
+    api_client: TestClient,
+    synthetic_mp4: Path,
+) -> None:
+    """POST /api/sessions/{id}/transcripts persists live segments and enforces guards."""
+    with synthetic_mp4.open("rb") as f:
+        vid_resp = api_client.post(
+            "/api/videos/upload",
+            files={"file": ("live_tx_clip.mp4", f, "video/mp4")},
+            data={"normalize_cfr": "false"},
+        )
+    assert vid_resp.status_code == 201
+    video_id = vid_resp.json()["id"]
+
+    s_resp = api_client.post(
+        "/api/sessions",
+        json={"video_id": video_id, "expert_name": "expert_live"},
+    )
+    assert s_resp.status_code == 201
+    s_id = s_resp.json()["id"]
+
+    # Append valid live utterance
+    post_resp = api_client.post(
+        f"/api/sessions/{s_id}/transcripts",
+        json={
+            "start_video_s": 0.1,
+            "end_video_s": 0.35,
+            "start_rec_ms": 100,
+            "end_rec_ms": 350,
+            "text": "  boy in blue shorts struggling  ",
+        },
+    )
+    assert post_resp.status_code == 201
+    seg = post_resp.json()
+    assert seg["text"] == "boy in blue shorts struggling"
+    assert seg["start_video_s"] == 0.1
+
+    # Appears in GET /transcripts
+    list_resp = api_client.get(f"/api/sessions/{s_id}/transcripts")
+    assert list_resp.status_code == 200
+    assert len(list_resp.json()) == 1
+
+    # Empty/whitespace text rejected with 422
+    empty_resp = api_client.post(
+        f"/api/sessions/{s_id}/transcripts",
+        json={
+            "start_video_s": 0.1,
+            "end_video_s": 0.2,
+            "start_rec_ms": 100,
+            "end_rec_ms": 200,
+            "text": "   ",
+        },
+    )
+    assert empty_resp.status_code == 422
+
+    # Unknown session -> 404
+    missing_resp = api_client.post(
+        "/api/sessions/99999/transcripts",
+        json={
+            "start_video_s": 0.1,
+            "end_video_s": 0.2,
+            "start_rec_ms": 100,
+            "end_rec_ms": 200,
+            "text": "hello",
+        },
+    )
+    assert missing_resp.status_code == 404
+
+    # Locked session -> 409
+    assert api_client.post(f"/api/sessions/{s_id}/finalize").status_code == 200
+    locked_resp = api_client.post(
+        f"/api/sessions/{s_id}/transcripts",
+        json={
+            "start_video_s": 0.4,
+            "end_video_s": 0.5,
+            "start_rec_ms": 400,
+            "end_rec_ms": 500,
+            "text": "too late",
+        },
+    )
+    assert locked_resp.status_code == 409
