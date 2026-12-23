@@ -339,3 +339,161 @@ def test_transcribe_live_audio_chunk_endpoint(
         ).status_code
         == 409
     )
+
+
+def test_update_and_delete_transcript_segment_api(
+    api_client: TestClient,
+    synthetic_mp4: Path,
+) -> None:
+    """PATCH and DELETE /api/sessions/{id}/transcripts/{seg_id} enforce validation and locks."""
+    with synthetic_mp4.open("rb") as f:
+        vid_resp = api_client.post(
+            "/api/videos/upload",
+            files={"file": ("edit_tx_clip.mp4", f, "video/mp4")},
+            data={"normalize_cfr": "false"},
+        )
+    assert vid_resp.status_code == 201
+    video_id = vid_resp.json()["id"]
+
+    s1_resp = api_client.post(
+        "/api/sessions",
+        json={"video_id": video_id, "expert_name": "expert_edit_1"},
+    )
+    assert s1_resp.status_code == 201
+    s1_id = s1_resp.json()["id"]
+
+    s2_resp = api_client.post(
+        "/api/sessions",
+        json={"video_id": video_id, "expert_name": "expert_edit_2"},
+    )
+    assert s2_resp.status_code == 201
+    s2_id = s2_resp.json()["id"]
+
+    # Create segment in s1
+    create_resp = api_client.post(
+        f"/api/sessions/{s1_id}/transcripts",
+        json={
+            "start_video_s": 2.0,
+            "end_video_s": 5.0,
+            "start_rec_ms": 2000,
+            "end_rec_ms": 5000,
+            "text": "toolhead homes",
+        },
+    )
+    assert create_resp.status_code == 201
+    seg_id = create_resp.json()["id"]
+
+    # PATCH text only -> 200, trimmed text persisted, words_json cleared to None
+    patch_text_resp = api_client.patch(
+        f"/api/sessions/{s1_id}/transcripts/{seg_id}",
+        json={"text": "  Now the tool head is homing.  "},
+    )
+    assert patch_text_resp.status_code == 200
+    assert patch_text_resp.json()["text"] == "Now the tool head is homing."
+    assert patch_text_resp.json()["words_json"] is None
+    assert patch_text_resp.json()["start_video_s"] == 2.0
+    assert patch_text_resp.json()["end_video_s"] == 5.0
+
+    # PATCH start_video_s and end_video_s -> 200
+    patch_time_resp = api_client.patch(
+        f"/api/sessions/{s1_id}/transcripts/{seg_id}",
+        json={"start_video_s": 11.01, "end_video_s": 12.73},
+    )
+    assert patch_time_resp.status_code == 200
+    assert patch_time_resp.json()["start_video_s"] == 11.01
+    assert patch_time_resp.json()["end_video_s"] == 12.73
+
+    # Validation errors
+    assert (
+        api_client.patch(
+            f"/api/sessions/{s1_id}/transcripts/{seg_id}",
+            json={"text": "   "},
+        ).status_code
+        == 422
+    )
+    assert (
+        api_client.patch(
+            f"/api/sessions/{s1_id}/transcripts/{seg_id}",
+            json={"start_video_s": -1.0},
+        ).status_code
+        == 422
+    )
+    assert (
+        api_client.patch(
+            f"/api/sessions/{s1_id}/transcripts/{seg_id}",
+            json={"start_video_s": 10.0, "end_video_s": 5.0},
+        ).status_code
+        == 422
+    )
+    # Partial patch resulting in end < existing start -> 400
+    assert (
+        api_client.patch(
+            f"/api/sessions/{s1_id}/transcripts/{seg_id}",
+            json={"end_video_s": 5.0},
+        ).status_code
+        == 400
+    )
+    # Partial patch resulting in start > existing end -> 400
+    assert (
+        api_client.patch(
+            f"/api/sessions/{s1_id}/transcripts/{seg_id}",
+            json={"start_video_s": 20.0},
+        ).status_code
+        == 400
+    )
+
+    # Not-found guards
+    assert (
+        api_client.patch(
+            f"/api/sessions/99999/transcripts/{seg_id}",
+            json={"text": "nope"},
+        ).status_code
+        == 404
+    )
+    assert (
+        api_client.patch(
+            f"/api/sessions/{s1_id}/transcripts/99999",
+            json={"text": "nope"},
+        ).status_code
+        == 404
+    )
+    # Segment belonging to another session -> 404
+    assert (
+        api_client.patch(
+            f"/api/sessions/{s2_id}/transcripts/{seg_id}",
+            json={"text": "cross-session"},
+        ).status_code
+        == 404
+    )
+    assert api_client.delete(f"/api/sessions/{s2_id}/transcripts/{seg_id}").status_code == 404
+
+    # DELETE -> 204 and removed from GET
+    del_resp = api_client.delete(f"/api/sessions/{s1_id}/transcripts/{seg_id}")
+    assert del_resp.status_code == 204
+    list_after_del = api_client.get(f"/api/sessions/{s1_id}/transcripts")
+    assert list_after_del.status_code == 200
+    assert list_after_del.json() == []
+
+    # Create another segment, finalize/lock session -> PATCH and DELETE return 409
+    seg2_resp = api_client.post(
+        f"/api/sessions/{s1_id}/transcripts",
+        json={
+            "start_video_s": 17.0,
+            "end_video_s": 18.0,
+            "start_rec_ms": 17000,
+            "end_rec_ms": 18000,
+            "text": "Select file",
+        },
+    )
+    assert seg2_resp.status_code == 201
+    seg2_id = seg2_resp.json()["id"]
+
+    assert api_client.post(f"/api/sessions/{s1_id}/finalize").status_code == 200
+    assert (
+        api_client.patch(
+            f"/api/sessions/{s1_id}/transcripts/{seg2_id}",
+            json={"text": "edited after lock"},
+        ).status_code
+        == 409
+    )
+    assert api_client.delete(f"/api/sessions/{s1_id}/transcripts/{seg2_id}").status_code == 409

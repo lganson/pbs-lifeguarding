@@ -11,10 +11,11 @@ from fastapi import (
     Form,
     HTTPException,
     Request,
+    Response,
     UploadFile,
     status,
 )
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlmodel import Session
 
 from pbs_lifeguarding.config import AppSettings
@@ -26,12 +27,15 @@ from pbs_lifeguarding.providers.transcription import (
 from pbs_lifeguarding.services.sessions import SessionLockedError, SessionNotFoundError
 from pbs_lifeguarding.services.transcription import (
     MissingAudioError,
+    TranscriptSegmentNotFoundError,
     append_transcript_segment,
     create_transcription_job,
+    delete_transcript_segment,
     execute_transcription_job,
     list_processing_jobs,
     list_transcript_segments,
     transcribe_audio_chunk,
+    update_transcript_segment,
 )
 
 router = APIRouter(tags=["transcription"])
@@ -51,6 +55,32 @@ class LiveTranscriptCreateRequest(BaseModel):
         if not cleaned:
             raise ValueError("Transcript text cannot be empty")
         return cleaned
+
+
+class TranscriptSegmentPatchRequest(BaseModel):
+    text: str | None = None
+    start_video_s: float | None = Field(default=None, ge=0.0)
+    end_video_s: float | None = Field(default=None, ge=0.0)
+
+    @field_validator("text")
+    @classmethod
+    def _validate_non_empty_optional_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Transcript text cannot be empty")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_time_range(self) -> TranscriptSegmentPatchRequest:
+        if (
+            self.start_video_s is not None
+            and self.end_video_s is not None
+            and self.end_video_s < self.start_video_s
+        ):
+            raise ValueError("end_video_s must be greater than or equal to start_video_s")
+        return self
 
 
 def _get_settings(request: Request) -> AppSettings:
@@ -154,6 +184,55 @@ def post_live_transcript(
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.patch(
+    "/api/sessions/{session_id}/transcripts/{segment_id}",
+    response_model=TranscriptSegment,
+)
+def patch_transcript_segment(
+    session_id: int,
+    segment_id: int,
+    payload: TranscriptSegmentPatchRequest,
+    request: Request,
+) -> TranscriptSegment:
+    """Edit text or timestamps of a TranscriptSegment on an unlocked session."""
+    with Session(_get_engine(request)) as db:
+        try:
+            return update_transcript_segment(
+                db,
+                session_id=session_id,
+                segment_id=segment_id,
+                text=payload.text,
+                start_video_s=payload.start_video_s,
+                end_video_s=payload.end_video_s,
+            )
+        except (SessionNotFoundError, TranscriptSegmentNotFoundError) as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except SessionLockedError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.delete(
+    "/api/sessions/{session_id}/transcripts/{segment_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def remove_transcript_segment(
+    session_id: int,
+    segment_id: int,
+    request: Request,
+) -> Response:
+    """Delete a TranscriptSegment from an unlocked session."""
+    with Session(_get_engine(request)) as db:
+        try:
+            delete_transcript_segment(db, session_id=session_id, segment_id=segment_id)
+        except (SessionNotFoundError, TranscriptSegmentNotFoundError) as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except SessionLockedError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post(

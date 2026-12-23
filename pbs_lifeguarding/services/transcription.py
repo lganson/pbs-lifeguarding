@@ -28,6 +28,10 @@ class MissingAudioError(ValueError):
     """Raised when attempting to transcribe a session without recorded audio."""
 
 
+class TranscriptSegmentNotFoundError(LookupError):
+    """Raised when a TranscriptSegment cannot be found in the target session."""
+
+
 def align_segments_to_video_time(
     *,
     session_id: int,
@@ -259,6 +263,74 @@ def transcribe_audio_chunk(
         for row in created:
             db.refresh(row)
     return created
+
+
+def update_transcript_segment(
+    db: Session,
+    *,
+    session_id: int,
+    segment_id: int,
+    text: str | None = None,
+    start_video_s: float | None = None,
+    end_video_s: float | None = None,
+) -> TranscriptSegment:
+    """Update text or timestamps of a TranscriptSegment on an unlocked session."""
+    expert_session = db.get(ExpertSession, session_id)
+    if expert_session is None:
+        raise SessionNotFoundError(f"ExpertSession {session_id} not found")
+    if expert_session.is_locked:
+        raise SessionLockedError(f"ExpertSession {session_id} is finalized and locked")
+
+    segment = db.get(TranscriptSegment, segment_id)
+    if segment is None or segment.session_id != session_id:
+        raise TranscriptSegmentNotFoundError(
+            f"TranscriptSegment {segment_id} not found in session {session_id}"
+        )
+
+    if text is not None:
+        cleaned = text.strip()
+        if not cleaned:
+            raise ValueError("Transcript segment text cannot be empty")
+        if cleaned != segment.text:
+            segment.text = cleaned
+            segment.words_json = None
+
+    new_start = segment.start_video_s if start_video_s is None else float(start_video_s)
+    new_end = segment.end_video_s if end_video_s is None else float(end_video_s)
+    if new_start < 0.0 or new_end < 0.0:
+        raise ValueError("Timestamps must be >= 0.0")
+    if new_end < new_start:
+        raise ValueError("end_video_s must be greater than or equal to start_video_s")
+
+    segment.start_video_s = new_start
+    segment.end_video_s = new_end
+    db.add(segment)
+    db.commit()
+    db.refresh(segment)
+    return segment
+
+
+def delete_transcript_segment(
+    db: Session,
+    *,
+    session_id: int,
+    segment_id: int,
+) -> None:
+    """Delete a TranscriptSegment from an unlocked session."""
+    expert_session = db.get(ExpertSession, session_id)
+    if expert_session is None:
+        raise SessionNotFoundError(f"ExpertSession {session_id} not found")
+    if expert_session.is_locked:
+        raise SessionLockedError(f"ExpertSession {session_id} is finalized and locked")
+
+    segment = db.get(TranscriptSegment, segment_id)
+    if segment is None or segment.session_id != session_id:
+        raise TranscriptSegmentNotFoundError(
+            f"TranscriptSegment {segment_id} not found in session {session_id}"
+        )
+
+    db.delete(segment)
+    db.commit()
 
 
 def list_processing_jobs(db: Session, target_id: str | None = None) -> list[ProcessingJob]:
