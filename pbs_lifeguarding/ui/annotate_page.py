@@ -19,8 +19,12 @@ from pbs_lifeguarding.services.sessions import (
 )
 from pbs_lifeguarding.services.transcription import (
     MissingAudioError,
+    TranscriptSegmentNotFoundError,
+    append_transcript_segment,
+    delete_transcript_segment,
     list_transcript_segments,
     run_transcription_job,
+    update_transcript_segment,
 )
 from pbs_lifeguarding.ui.shell import render_shell
 
@@ -116,11 +120,22 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
 
                     def handle_video_change(e: Any) -> None:
                         state["video_id"] = e.value
+                        if state["session_id"] is not None and e.value is not None:
+                            with Session(engine) as db:  # type: ignore[arg-type]
+                                sess = db.get(ExpertSession, int(state["session_id"]))
+                                if sess is None or sess.video_id != int(e.value):
+                                    state["session_id"] = None
+                                    state["is_locked"] = False
                         if e.value is not None:
                             ui.run_javascript(
                                 f"window.pbsAnnotator && "
                                 f"window.pbsAnnotator.setVideoSource({int(e.value)});"
                             )
+                        session_selector.refresh()
+                        session_controls.refresh()
+                        markers_sidebar.refresh()
+                        transcript_sidebar.refresh()
+                        _configure_js()
 
                     ui.select(
                         options=video_options,
@@ -128,6 +143,57 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                         label="Video",
                         on_change=handle_video_change,
                     ).classes("min-w-[240px]")
+
+                    @ui.refreshable
+                    def session_selector() -> None:
+                        vid = state["video_id"]
+                        sess_options: dict[int, str] = {}
+                        if vid is not None:
+                            with Session(engine) as db:  # type: ignore[arg-type]
+                                rows = list(
+                                    db.exec(
+                                        select(ExpertSession)
+                                        .where(ExpertSession.video_id == int(vid))
+                                        .order_by(ExpertSession.id.desc())  # type: ignore[union-attr]
+                                    ).all()
+                                )
+                            for s in rows:
+                                if s.id is not None:
+                                    lock_tag = "LOCKED" if s.is_locked else "UNLOCKED"
+                                    sess_options[s.id] = f"#{s.id} {s.expert_name} [{lock_tag}]"
+
+                        def handle_session_pick(e: Any) -> None:
+                            picked_id = e.value
+                            if picked_id is None:
+                                return
+                            if picked_id == state["session_id"]:
+                                return
+                            with Session(engine) as db:  # type: ignore[arg-type]
+                                picked = db.get(ExpertSession, int(picked_id))
+                            if picked is None:
+                                return
+                            state["session_id"] = picked.id
+                            state["expert_name"] = picked.expert_name
+                            state["allow_pause"] = picked.allow_pause
+                            state["allow_rewind"] = picked.allow_rewind
+                            state["allow_scrub"] = picked.allow_scrub
+                            state["is_locked"] = picked.is_locked
+                            _configure_js()
+                            session_controls.refresh()
+                            markers_sidebar.refresh()
+                            transcript_sidebar.refresh()
+
+                        current_val = (
+                            state["session_id"] if state["session_id"] in sess_options else None
+                        )
+                        ui.select(
+                            options=sess_options,
+                            value=current_val,
+                            label="Load Existing Session",
+                            on_change=handle_session_pick,
+                        ).classes("min-w-[220px]")
+
+                    session_selector()
 
                     ui.input(
                         label="Expert ID / Name",
@@ -167,6 +233,7 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                         state["session_id"] = created.id
                         state["is_locked"] = False
                         _configure_js()
+                        session_selector.refresh()
                         markers_sidebar.refresh()
                         transcript_sidebar.refresh()
                         session_controls.refresh()
@@ -214,8 +281,10 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                                     finalize_expert_session(db, int(state["session_id"]))
                                 state["is_locked"] = True
                                 _configure_js()
+                                session_selector.refresh()
                                 session_controls.refresh()
                                 markers_sidebar.refresh()
+                                transcript_sidebar.refresh()
                                 ui.notify("Session finalized & locked.", type="positive")
 
                             ui.button("Finalize & Lock", on_click=handle_finalize).props(
@@ -413,39 +482,228 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
 
                         if not segments:
                             hint = (
-                                "Click Run Transcription to align spoken commentary."
+                                "Click Run Transcription to align spoken commentary, or add "
+                                "segments manually below."
                                 if has_audio
-                                else "Record and save audio first to enable ASR."
+                                else (
+                                    "Record audio for ASR or add transcript segments "
+                                    "manually below."
+                                )
                             )
                             ui.label(hint).classes("text-xs text-zinc-500")
-                            return
 
                         for seg in segments:
-                            with (
-                                ui.column()
-                                .classes(
-                                    "w-full p-2 border border-zinc-200 rounded-sm gap-1 "
-                                    "cursor-pointer hover:bg-zinc-50"
-                                )
-                                .on(
-                                    "click",
-                                    lambda _e, t=seg.start_video_s: ui.run_javascript(
-                                        f"window.pbsAnnotator && window.pbsAnnotator.jumpTo({t});"
-                                    ),
-                                )
+                            seg_id = seg.id or 0
+                            seg_draft: dict[str, Any] = {
+                                "start": float(seg.start_video_s),
+                                "end": float(seg.end_video_s),
+                                "text": str(seg.text),
+                            }
+                            with ui.column().classes(
+                                "w-full p-2.5 border border-zinc-200 rounded-sm gap-2"
                             ):
-                                with ui.row().classes("w-full items-center justify-between"):
+                                with ui.row().classes("w-full items-center justify-between gap-1"):
                                     ui.label(
                                         f"[{seg.start_video_s:.2f}s - {seg.end_video_s:.2f}s]"
-                                    ).classes("pbs-mono text-xs text-zinc-500")
-                                    ui.button(
-                                        "Jump",
-                                        on_click=lambda _e, t=seg.start_video_s: ui.run_javascript(
+                                    ).classes(
+                                        "pbs-mono text-xs text-zinc-600 cursor-pointer "
+                                        "hover:underline"
+                                    ).on(
+                                        "click",
+                                        lambda _e, t=seg.start_video_s: ui.run_javascript(
                                             f"window.pbsAnnotator && "
                                             f"window.pbsAnnotator.jumpTo({t});"
                                         ),
-                                    ).props("flat dense size=sm").classes("pbs-mono text-xs")
-                                ui.label(seg.text).classes("text-xs text-zinc-800")
+                                    )
+                                    with ui.row().classes("items-center gap-1"):
+                                        ui.button(
+                                            "Jump",
+                                            on_click=lambda _e, t=seg.start_video_s: (
+                                                ui.run_javascript(
+                                                    f"window.pbsAnnotator && "
+                                                    f"window.pbsAnnotator.jumpTo({t});"
+                                                )
+                                            ),
+                                        ).props("flat dense size=sm").classes("pbs-mono text-xs")
+
+                                        async def _save_seg(
+                                            _e: Any,
+                                            target_seg_id: int = seg_id,
+                                            draft: dict[str, Any] = seg_draft,
+                                        ) -> None:
+                                            try:
+                                                start_val = float(draft["start"])
+                                                end_val = float(draft["end"])
+                                            except (TypeError, ValueError):
+                                                ui.notify(
+                                                    "Start and end times must be valid numbers.",
+                                                    type="warning",
+                                                )
+                                                return
+                                            try:
+                                                with Session(engine) as db:  # type: ignore[arg-type]
+                                                    update_transcript_segment(
+                                                        db,
+                                                        session_id=int(sid),
+                                                        segment_id=target_seg_id,
+                                                        text=str(draft["text"]),
+                                                        start_video_s=start_val,
+                                                        end_video_s=end_val,
+                                                    )
+                                                _configure_js()
+                                                transcript_sidebar.refresh()
+                                                ui.notify(
+                                                    "Transcript segment updated.",
+                                                    type="positive",
+                                                )
+                                            except (
+                                                SessionLockedError,
+                                                TranscriptSegmentNotFoundError,
+                                                ValueError,
+                                            ) as exc:
+                                                ui.notify(str(exc), type="negative")
+
+                                        ui.button("Save", on_click=_save_seg).props(
+                                            "flat dense size=sm color=dark"
+                                        ).classes("pbs-mono text-xs").set_enabled(
+                                            not state["is_locked"]
+                                        )
+
+                                        async def _delete_seg(
+                                            _e: Any,
+                                            target_seg_id: int = seg_id,
+                                        ) -> None:
+                                            try:
+                                                with Session(engine) as db:  # type: ignore[arg-type]
+                                                    delete_transcript_segment(
+                                                        db,
+                                                        session_id=int(sid),
+                                                        segment_id=target_seg_id,
+                                                    )
+                                                _configure_js()
+                                                transcript_sidebar.refresh()
+                                                ui.notify(
+                                                    "Transcript segment deleted.",
+                                                    type="positive",
+                                                )
+                                            except (
+                                                SessionLockedError,
+                                                TranscriptSegmentNotFoundError,
+                                            ) as exc:
+                                                ui.notify(str(exc), type="negative")
+
+                                        ui.button("Del", on_click=_delete_seg).props(
+                                            "flat dense size=sm color=negative"
+                                        ).classes("pbs-mono text-xs").set_enabled(
+                                            not state["is_locked"]
+                                        )
+
+                                with ui.row().classes("w-full items-center gap-2"):
+                                    ui.number(
+                                        label="Start (s)",
+                                        value=seg_draft["start"],
+                                        min=0.0,
+                                        step=0.1,
+                                        format="%.2f",
+                                        on_change=lambda e, d=seg_draft: d.__setitem__(
+                                            "start", e.value
+                                        ),
+                                    ).props("dense outlined").classes("flex-1 text-xs").set_enabled(
+                                        not state["is_locked"]
+                                    )
+                                    ui.number(
+                                        label="End (s)",
+                                        value=seg_draft["end"],
+                                        min=0.0,
+                                        step=0.1,
+                                        format="%.2f",
+                                        on_change=lambda e, d=seg_draft: d.__setitem__(
+                                            "end", e.value
+                                        ),
+                                    ).props("dense outlined").classes("flex-1 text-xs").set_enabled(
+                                        not state["is_locked"]
+                                    )
+
+                                ui.textarea(
+                                    label="Transcript Text",
+                                    value=seg_draft["text"],
+                                    on_change=lambda e, d=seg_draft: d.__setitem__(
+                                        "text", str(e.value or "")
+                                    ),
+                                ).props("dense outlined autogrow").classes(
+                                    "w-full text-xs"
+                                ).set_enabled(not state["is_locked"])
+
+                        if not state["is_locked"]:
+                            new_seg: dict[str, Any] = {"start": 0.0, "end": 1.0, "text": ""}
+                            with ui.column().classes(
+                                "w-full p-2.5 border border-dashed border-zinc-300 "
+                                "rounded-sm bg-zinc-50 gap-2"
+                            ):
+                                ui.label("ADD TRANSCRIPT SEGMENT").classes(
+                                    "pbs-mono text-[11px] font-semibold text-zinc-600"
+                                )
+                                with ui.row().classes("w-full items-center gap-2"):
+                                    ui.number(
+                                        label="Start (s)",
+                                        value=new_seg["start"],
+                                        min=0.0,
+                                        step=0.1,
+                                        format="%.2f",
+                                        on_change=lambda e: new_seg.__setitem__("start", e.value),
+                                    ).props("dense outlined").classes("flex-1 text-xs")
+                                    ui.number(
+                                        label="End (s)",
+                                        value=new_seg["end"],
+                                        min=0.0,
+                                        step=0.1,
+                                        format="%.2f",
+                                        on_change=lambda e: new_seg.__setitem__("end", e.value),
+                                    ).props("dense outlined").classes("flex-1 text-xs")
+                                ui.input(
+                                    placeholder="Event description...",
+                                    value=new_seg["text"],
+                                    on_change=lambda e: new_seg.__setitem__(
+                                        "text", str(e.value or "")
+                                    ),
+                                ).props("dense outlined").classes("w-full text-xs")
+
+                                async def _add_seg() -> None:
+                                    try:
+                                        start_val = float(new_seg["start"])
+                                        end_val = float(new_seg["end"])
+                                    except (TypeError, ValueError):
+                                        ui.notify(
+                                            "Start and end times must be valid numbers.",
+                                            type="warning",
+                                        )
+                                        return
+                                    if end_val < start_val or start_val < 0.0:
+                                        ui.notify(
+                                            "End time must be >= start time (>= 0.0).",
+                                            type="warning",
+                                        )
+                                        return
+                                    try:
+                                        with Session(engine) as db:  # type: ignore[arg-type]
+                                            append_transcript_segment(
+                                                db,
+                                                session_id=int(sid),
+                                                start_video_s=start_val,
+                                                end_video_s=end_val,
+                                                start_rec_ms=int(start_val * 1000),
+                                                end_rec_ms=int(end_val * 1000),
+                                                text=str(new_seg["text"]),
+                                            )
+                                        _configure_js()
+                                        transcript_sidebar.refresh()
+                                        ui.notify("Transcript segment added.", type="positive")
+                                    except (SessionLockedError, ValueError) as exc:
+                                        ui.notify(str(exc), type="negative")
+
+                                ui.button("+ Add Segment", on_click=_add_seg).props(
+                                    "unelevated color=dark size=sm"
+                                ).classes("pbs-mono text-xs w-fit")
 
                     transcript_sidebar()
 

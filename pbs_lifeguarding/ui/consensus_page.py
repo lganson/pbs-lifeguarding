@@ -196,6 +196,10 @@ def register_consensus_page(settings: AppSettings, engine: object) -> None:
                                     except (SessionNotFoundError, SessionLockedError) as exc:
                                         ui.notify(str(exc), type="negative")
 
+                                ui.link("Edit", f"/annotate?session_id={lane_sid}").classes(
+                                    "pbs-mono text-xs text-zinc-700 underline"
+                                )
+
                                 ui.button("Remove", on_click=_remove_session).props(
                                     "flat dense size=sm color=negative"
                                 ).classes("pbs-mono text-xs").set_enabled(not lane_locked)
