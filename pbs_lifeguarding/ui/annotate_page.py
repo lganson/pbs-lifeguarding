@@ -57,7 +57,44 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
             "allow_rewind": active_session.allow_rewind if active_session else True,
             "allow_scrub": active_session.allow_scrub if active_session else True,
             "is_locked": active_session.is_locked if active_session else False,
+            "transcript_drafts": {},
         }
+
+        def _flush_pending_transcripts() -> tuple[int, list[str]]:
+            sid = state["session_id"]
+            if sid is None or state["is_locked"]:
+                return (0, [])
+            saved_count = 0
+            errors: list[str] = []
+            drafts: dict[int, dict[str, Any]] = state["transcript_drafts"]
+            for seg_id, draft in list(drafts.items()):
+                if not draft.get("dirty"):
+                    continue
+                try:
+                    start_val = float(draft["start"])
+                    end_val = float(draft["end"])
+                except (TypeError, ValueError):
+                    errors.append(f"Segment #{seg_id}: Start and end times must be valid numbers.")
+                    continue
+                try:
+                    with Session(engine) as db:  # type: ignore[arg-type]
+                        update_transcript_segment(
+                            db,
+                            session_id=int(sid),
+                            segment_id=seg_id,
+                            text=str(draft["text"]),
+                            start_video_s=start_val,
+                            end_video_s=end_val,
+                        )
+                    draft["dirty"] = False
+                    saved_count += 1
+                except (
+                    SessionLockedError,
+                    TranscriptSegmentNotFoundError,
+                    ValueError,
+                ) as exc:
+                    errors.append(f"Segment #{seg_id}: {exc}")
+            return (saved_count, errors)
 
         def _configure_js() -> None:
             sid = state["session_id"]
@@ -126,6 +163,7 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                                 if sess is None or sess.video_id != int(e.value):
                                     state["session_id"] = None
                                     state["is_locked"] = False
+                                    state["transcript_drafts"].clear()
                         if e.value is not None:
                             ui.run_javascript(
                                 f"window.pbsAnnotator && "
@@ -178,6 +216,7 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                             state["allow_rewind"] = picked.allow_rewind
                             state["allow_scrub"] = picked.allow_scrub
                             state["is_locked"] = picked.is_locked
+                            state["transcript_drafts"].clear()
                             _configure_js()
                             session_controls.refresh()
                             markers_sidebar.refresh()
@@ -232,6 +271,7 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                             )
                         state["session_id"] = created.id
                         state["is_locked"] = False
+                        state["transcript_drafts"].clear()
                         _configure_js()
                         session_selector.refresh()
                         markers_sidebar.refresh()
@@ -265,11 +305,27 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                             ).props("unelevated color=negative").set_enabled(
                                 sid is not None and not state["is_locked"]
                             )
+
+                            async def handle_stop_and_save() -> None:
+                                saved_count, errors = _flush_pending_transcripts()
+                                ui.run_javascript(
+                                    "window.pbsAnnotator && window.pbsAnnotator.stopRecording();"
+                                )
+                                _configure_js()
+                                if errors:
+                                    ui.notify(errors[0], type="warning")
+                                elif saved_count > 0:
+                                    transcript_sidebar.refresh()
+                                    ui.notify(
+                                        f"Saved {saved_count} transcript edit(s).",
+                                        type="positive",
+                                    )
+                                else:
+                                    ui.notify("Session saved.", type="positive")
+
                             ui.button(
                                 "Stop & Save",
-                                on_click=lambda: ui.run_javascript(
-                                    "window.pbsAnnotator && window.pbsAnnotator.stopRecording();"
-                                ),
+                                on_click=handle_stop_and_save,
                             ).props("outline color=dark").set_enabled(
                                 sid is not None and not state["is_locked"]
                             )
@@ -277,9 +333,17 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                             async def handle_finalize() -> None:
                                 if state["session_id"] is None:
                                     return
+                                _saved, errors = _flush_pending_transcripts()
+                                if errors:
+                                    ui.notify(
+                                        f"Fix transcript edits before locking: {errors[0]}",
+                                        type="warning",
+                                    )
+                                    return
                                 with Session(engine) as db:  # type: ignore[arg-type]
                                     finalize_expert_session(db, int(state["session_id"]))
                                 state["is_locked"] = True
+                                state["transcript_drafts"].clear()
                                 _configure_js()
                                 session_selector.refresh()
                                 session_controls.refresh()
@@ -492,28 +556,40 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                             )
                             ui.label(hint).classes("text-xs text-zinc-500")
 
+                        drafts: dict[int, dict[str, Any]] = state["transcript_drafts"]
                         for seg in segments:
                             seg_id = seg.id or 0
-                            seg_draft: dict[str, Any] = {
-                                "start": float(seg.start_video_s),
-                                "end": float(seg.end_video_s),
-                                "text": str(seg.text),
-                            }
+                            existing_draft = drafts.get(seg_id)
+                            if existing_draft is not None and existing_draft.get("dirty"):
+                                seg_draft = existing_draft
+                            else:
+                                seg_draft = {
+                                    "start": float(seg.start_video_s),
+                                    "end": float(seg.end_video_s),
+                                    "text": str(seg.text),
+                                    "dirty": False,
+                                }
+                                drafts[seg_id] = seg_draft
+
                             with ui.column().classes(
                                 "w-full p-2.5 border border-zinc-200 rounded-sm gap-2"
                             ):
                                 with ui.row().classes("w-full items-center justify-between gap-1"):
-                                    ui.label(
-                                        f"[{seg.start_video_s:.2f}s - {seg.end_video_s:.2f}s]"
-                                    ).classes(
-                                        "pbs-mono text-xs text-zinc-600 cursor-pointer "
-                                        "hover:underline"
-                                    ).on(
-                                        "click",
-                                        lambda _e, t=seg.start_video_s: ui.run_javascript(
-                                            f"window.pbsAnnotator && "
-                                            f"window.pbsAnnotator.jumpTo({t});"
-                                        ),
+                                    ts_label = (
+                                        ui.label(
+                                            f"[{seg.start_video_s:.2f}s - {seg.end_video_s:.2f}s]"
+                                        )
+                                        .classes(
+                                            "pbs-mono text-xs text-zinc-600 cursor-pointer "
+                                            "hover:underline"
+                                        )
+                                        .on(
+                                            "click",
+                                            lambda _e, t=seg.start_video_s: ui.run_javascript(
+                                                f"window.pbsAnnotator && "
+                                                f"window.pbsAnnotator.jumpTo({t});"
+                                            ),
+                                        )
                                     )
                                     with ui.row().classes("items-center gap-1"):
                                         ui.button(
@@ -550,6 +626,7 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                                                         start_video_s=start_val,
                                                         end_video_s=end_val,
                                                     )
+                                                draft["dirty"] = False
                                                 _configure_js()
                                                 transcript_sidebar.refresh()
                                                 ui.notify(
@@ -580,6 +657,7 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                                                         session_id=int(sid),
                                                         segment_id=target_seg_id,
                                                     )
+                                                drafts.pop(target_seg_id, None)
                                                 _configure_js()
                                                 transcript_sidebar.refresh()
                                                 ui.notify(
@@ -598,6 +676,49 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                                             not state["is_locked"]
                                         )
 
+                                def _handle_field_change(
+                                    e: Any,
+                                    field: str,
+                                    target_seg_id: int = seg_id,
+                                    draft: dict[str, Any] = seg_draft,
+                                    label: Any = ts_label,
+                                ) -> None:
+                                    draft[field] = (
+                                        str(e.value or "") if field == "text" else e.value
+                                    )
+                                    draft["dirty"] = True
+                                    if state["is_locked"] or state["session_id"] is None:
+                                        return
+                                    cleaned = str(draft["text"]).strip()
+                                    if not cleaned:
+                                        return
+                                    try:
+                                        start_val = float(draft["start"])
+                                        end_val = float(draft["end"])
+                                    except (TypeError, ValueError):
+                                        return
+                                    if start_val < 0.0 or end_val < start_val:
+                                        return
+                                    try:
+                                        with Session(engine) as db:  # type: ignore[arg-type]
+                                            update_transcript_segment(
+                                                db,
+                                                session_id=int(state["session_id"]),
+                                                segment_id=target_seg_id,
+                                                text=cleaned,
+                                                start_video_s=start_val,
+                                                end_video_s=end_val,
+                                            )
+                                        draft["dirty"] = False
+                                        label.set_text(f"[{start_val:.2f}s - {end_val:.2f}s]")
+                                        _configure_js()
+                                    except (
+                                        SessionLockedError,
+                                        TranscriptSegmentNotFoundError,
+                                        ValueError,
+                                    ):
+                                        pass
+
                                 with ui.row().classes("w-full items-center gap-2"):
                                     ui.number(
                                         label="Start (s)",
@@ -605,9 +726,7 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                                         min=0.0,
                                         step=0.1,
                                         format="%.2f",
-                                        on_change=lambda e, d=seg_draft: d.__setitem__(
-                                            "start", e.value
-                                        ),
+                                        on_change=lambda e, fn=_handle_field_change: fn(e, "start"),
                                     ).props("dense outlined").classes("flex-1 text-xs").set_enabled(
                                         not state["is_locked"]
                                     )
@@ -617,9 +736,7 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                                         min=0.0,
                                         step=0.1,
                                         format="%.2f",
-                                        on_change=lambda e, d=seg_draft: d.__setitem__(
-                                            "end", e.value
-                                        ),
+                                        on_change=lambda e, fn=_handle_field_change: fn(e, "end"),
                                     ).props("dense outlined").classes("flex-1 text-xs").set_enabled(
                                         not state["is_locked"]
                                     )
@@ -627,9 +744,7 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
                                 ui.textarea(
                                     label="Transcript Text",
                                     value=seg_draft["text"],
-                                    on_change=lambda e, d=seg_draft: d.__setitem__(
-                                        "text", str(e.value or "")
-                                    ),
+                                    on_change=lambda e, fn=_handle_field_change: fn(e, "text"),
                                 ).props("dense outlined autogrow").classes(
                                     "w-full text-xs"
                                 ).set_enabled(not state["is_locked"])
