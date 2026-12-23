@@ -13,7 +13,11 @@
     mediaRecorder: null,
     audioChunks: [],
     audioStream: null,
+    audioCtx: null,
+    meterRaf: null,
     recognition: null,
+    speechFatalError: false,
+    speechRestartTimer: null,
     utteranceStartRecMs: null,
     utteranceStartVideoS: null,
     markers: [],
@@ -27,7 +31,83 @@
       status: document.getElementById("pbs-live-status"),
       transcriptFeed: document.getElementById("pbs-live-transcript"),
       transcriptInterim: document.getElementById("pbs-live-interim"),
+      micSelect: document.getElementById("pbs-mic-select"),
+      micLevelBar: document.getElementById("pbs-mic-level-bar"),
     };
+  }
+
+  async function populateMicDevices() {
+    const { micSelect } = getElements();
+    if (!micSelect || !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const inputs = devices.filter((d) => d.kind === "audioinput");
+      const prev = micSelect.value;
+      micSelect.innerHTML = "";
+      const defOpt = document.createElement("option");
+      defOpt.value = "";
+      defOpt.textContent = "Default Microphone";
+      micSelect.appendChild(defOpt);
+      inputs.forEach((d, idx) => {
+        const opt = document.createElement("option");
+        opt.value = d.deviceId;
+        opt.textContent = d.label || `Microphone ${idx + 1}`;
+        micSelect.appendChild(opt);
+      });
+      if (prev && inputs.some((d) => d.deviceId === prev)) {
+        micSelect.value = prev;
+      }
+    } catch (err) {
+      console.warn("Could not enumerate audio devices:", err);
+    }
+  }
+
+  function startMicMeter(stream) {
+    stopMicMeter();
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx || !stream) return;
+    try {
+      const ctx = new AudioCtx();
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      const data = new Uint8Array(analyser.frequencyBinCount);
+      state.audioCtx = ctx;
+
+      const tick = () => {
+        if (!state.isRecording || state.audioCtx !== ctx) return;
+        analyser.getByteTimeDomainData(data);
+        let peak = 0;
+        for (let i = 0; i < data.length; i++) {
+          const v = Math.abs(data[i] - 128) / 128;
+          if (v > peak) peak = v;
+        }
+        const pct = Math.min(100, Math.round(peak * 220));
+        const { micLevelBar } = getElements();
+        if (micLevelBar) {
+          micLevelBar.style.width = `${pct}%`;
+          micLevelBar.style.backgroundColor = pct > 15 ? "#16a34a" : "#a1a1aa";
+        }
+        state.meterRaf = requestAnimationFrame(tick);
+      };
+      state.meterRaf = requestAnimationFrame(tick);
+    } catch (err) {
+      console.warn("Mic meter unavailable:", err);
+    }
+  }
+
+  function stopMicMeter() {
+    if (state.meterRaf) {
+      cancelAnimationFrame(state.meterRaf);
+      state.meterRaf = null;
+    }
+    if (state.audioCtx) {
+      state.audioCtx.close().catch(() => {});
+      state.audioCtx = null;
+    }
+    const { micLevelBar } = getElements();
+    if (micLevelBar) micLevelBar.style.width = "0%";
   }
 
   function setInterimTranscript(text) {
@@ -112,8 +192,21 @@
     rec.continuous = true;
     rec.interimResults = true;
     rec.lang = "en-US";
+    state.speechFatalError = false;
     state.utteranceStartRecMs = null;
     state.utteranceStartVideoS = null;
+
+    rec.onaudiostart = () => {
+      if (state.isRecording && !state.speechFatalError) {
+        setInterimTranscript("Listening (mic active)...");
+      }
+    };
+
+    rec.onspeechstart = () => {
+      if (state.isRecording && !state.speechFatalError) {
+        setInterimTranscript("Speech detected...");
+      }
+    };
 
     rec.onresult = (event) => {
       const { video } = getElements();
@@ -144,35 +237,68 @@
           interimText += transcript;
         }
       }
-      setInterimTranscript(interimText.trim());
+      setInterimTranscript(interimText.trim() || "Listening...");
     };
 
     rec.onerror = (event) => {
-      if (event.error === "not-allowed" || event.error === "service-not-allowed") {
-        setInterimTranscript("Speech recognition blocked; full audio is still recorded for ASR.");
+      const errCode = event.error || "unknown";
+      console.warn("SpeechRecognition error:", errCode);
+      if (errCode === "no-speech") {
+        setInterimTranscript("Listening (waiting for speech)...");
+        return;
       }
+      if (errCode === "not-allowed" || errCode === "service-not-allowed") {
+        state.speechFatalError = true;
+        setInterimTranscript("Speech recognition blocked; full audio is still recorded for ASR.");
+        return;
+      }
+      if (errCode === "network") {
+        state.speechFatalError = true;
+        setInterimTranscript(
+          "Live browser speech unavailable (network error — Chrome/Edge cloud speech blocked or offline). Full audio is still recording for local ASR."
+        );
+        return;
+      }
+      if (errCode === "audio-capture") {
+        state.speechFatalError = true;
+        setInterimTranscript(
+          "No microphone signal detected by SpeechRecognition. Check selected mic & Windows mic privacy settings."
+        );
+        return;
+      }
+      setInterimTranscript(`Speech recognition error: ${errCode}`);
     };
 
     rec.onend = () => {
-      if (state.isRecording && state.recognition === rec) {
-        try {
-          rec.start();
-        } catch (_err) {
-          // Ignore restart race if already stopping
-        }
+      if (state.isRecording && !state.speechFatalError && state.recognition === rec) {
+        state.speechRestartTimer = setTimeout(() => {
+          if (state.isRecording && !state.speechFatalError && state.recognition === rec) {
+            try {
+              rec.start();
+            } catch (_err) {
+              // Ignore restart race if already stopping
+            }
+          }
+        }, 250);
       }
     };
 
     state.recognition = rec;
     try {
       rec.start();
-      setInterimTranscript("Listening...");
+      setInterimTranscript("Starting speech recognition...");
     } catch (err) {
       console.warn("SpeechRecognition start failed:", err);
+      setInterimTranscript("SpeechRecognition failed to start; full audio is still recorded.");
     }
   }
 
   function stopSpeechRecognition() {
+    if (state.speechRestartTimer) {
+      clearTimeout(state.speechRestartTimer);
+      state.speechRestartTimer = null;
+    }
+    state.speechFatalError = false;
     if (state.recognition) {
       const rec = state.recognition;
       state.recognition = null;
@@ -360,6 +486,7 @@
       state.isLocked = !!opts.isLocked;
       state.markers = opts.markers || [];
       renderLiveTranscript(opts.transcriptSegments || []);
+      populateMicDevices();
       wireVideoListeners();
       drawMarkers();
     },
@@ -374,16 +501,19 @@
       drawMarkers();
     },
     async startRecording() {
-      const { video } = getElements();
+      const { video, micSelect } = getElements();
       wireVideoListeners();
       state.isRecording = true;
       state.recordingStartMs = performance.now();
       state.maxWatchedTime = video ? video.currentTime || 0 : 0;
-      startSpeechRecognition();
 
       if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder) {
         try {
-          state.audioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          const selectedId = micSelect && micSelect.value ? micSelect.value : undefined;
+          const audioConstraint = selectedId ? { deviceId: { exact: selectedId } } : true;
+          state.audioStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
+          populateMicDevices();
+          startMicMeter(state.audioStream);
           state.audioChunks = [];
           state.mediaRecorder = new MediaRecorder(state.audioStream);
           state.mediaRecorder.ondataavailable = (e) => {
@@ -398,6 +528,10 @@
       } else {
         updateStatus("RECORDING TELEMETRY (NO MIC API)");
       }
+
+      setTimeout(() => {
+        if (state.isRecording) startSpeechRecognition();
+      }, 150);
 
       if (state.telemetryTimer) clearInterval(state.telemetryTimer);
       state.telemetryTimer = setInterval(() => {
@@ -414,6 +548,7 @@
       const { video } = getElements();
       state.isRecording = false;
       stopSpeechRecognition();
+      stopMicMeter();
       if (video && !video.paused) video.pause();
       if (state.telemetryTimer) {
         clearInterval(state.telemetryTimer);
