@@ -117,8 +117,9 @@ def _infer_category(text: str) -> str:
 class HeuristicConsensusProvider:
     """Deterministic local clustering using temporal proximity + token overlap."""
 
-    def __init__(self, time_gap_s: float = 4.0) -> None:
+    def __init__(self, time_gap_s: float = 4.0, direct_overlap_s: float = 1.5) -> None:
         self.time_gap_s = time_gap_s
+        self.direct_overlap_s = direct_overlap_s
 
     def cluster_mentions(
         self,
@@ -143,7 +144,15 @@ class HeuristicConsensusProvider:
                 )
                 if not overlaps_time:
                     continue
-                if any(_texts_similar(mention.text, c.text) for c in cluster):
+                cluster_sessions = {c.session_id for c in cluster}
+                is_direct_cross_session_overlap = (
+                    mention.session_id not in cluster_sessions
+                    and mention.start_time_s <= c_end + self.direct_overlap_s
+                    and mention.end_time_s >= c_start - self.direct_overlap_s
+                )
+                if is_direct_cross_session_overlap or any(
+                    _texts_similar(mention.text, c.text) for c in cluster
+                ):
                     cluster.append(mention)
                     placed = True
                     break
@@ -153,8 +162,8 @@ class HeuristicConsensusProvider:
         denom = max(1, total_experts)
         proposals: list[ConsensusProposal] = []
         for cluster in clusters:
-            unique_experts = {c.expert_name for c in cluster}
-            expert_count = len(unique_experts)
+            unique_sessions = {c.session_id for c in cluster}
+            expert_count = len(unique_sessions)
             representative = max(cluster, key=lambda c: len(c.text))
             combined_text = " ".join(c.text for c in cluster)
             proposals.append(
@@ -294,7 +303,7 @@ class OpenAICompatibleConsensusProvider:
         return _parse_llm_proposals(content, total_experts=total_experts)
 
 
-def get_consensus_provider(settings: AppSettings) -> ConsensusProvider:
+def get_consensus_provider(settings: AppSettings, *, time_gap_s: float = 4.0) -> ConsensusProvider:
     """Resolve configured ConsensusProvider."""
     if settings.consensus_provider == "ollama":
         model = settings.llm_model or _OLLAMA_PRESET_MODELS.get(
@@ -311,4 +320,4 @@ def get_consensus_provider(settings: AppSettings) -> ConsensusProvider:
             api_key=settings.llm_api_key,
             model=settings.llm_model or "gpt-4o-mini",
         )
-    return HeuristicConsensusProvider()
+    return HeuristicConsensusProvider(time_gap_s=time_gap_s)
