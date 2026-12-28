@@ -176,6 +176,7 @@ def create_track_for_event(
             w_norm=f.w_norm,
             h_norm=f.h_norm,
             visible=f.visible,
+            is_manual=(manual_seed is not None and f.frame_idx == anchor_frame),
         )
         for f in frames
     ]
@@ -213,17 +214,19 @@ def repropagate_track_with_corrections(
             .order_by(TrackKeyframe.frame_idx)  # type: ignore[arg-type]
         ).all()
     )
+    manual_kfs = [k for k in existing_kfs if k.is_manual]
+    manual_frame_set = {k.frame_idx for k in manual_kfs}
+    pos_corr_frames = {pt.frame_idx for pt in correction_points if pt.label == 1}
     if existing_kfs:
         start_frame = existing_kfs[0].frame_idx
         end_frame = existing_kfs[-1].frame_idx
-        mid_kf = existing_kfs[len(existing_kfs) // 2]
-        anchor_frame = mid_kf.frame_idx
-        anchor_box = (mid_kf.x_norm, mid_kf.y_norm, mid_kf.w_norm, mid_kf.h_norm)
+        anchor_src = manual_kfs[0] if manual_kfs else existing_kfs[len(existing_kfs) // 2]
+        anchor_frame = anchor_src.frame_idx
+        anchor_box = (anchor_src.x_norm, anchor_src.y_norm, anchor_src.w_norm, anchor_src.h_norm)
     else:
         start_frame, end_frame = 0, max(0, video.frame_count - 1)
         anchor_frame = start_frame
         anchor_box = (0.42, 0.42, 0.14, 0.20)
-
     pinned = [
         TrackedFrameBox(
             frame_idx=k.frame_idx,
@@ -234,7 +237,7 @@ def repropagate_track_with_corrections(
             h_norm=k.h_norm,
             visible=k.visible,
         )
-        for k in existing_kfs
+        for k in manual_kfs
     ]
 
     media_path = Path(video.processed_path or video.raw_path)
@@ -263,6 +266,7 @@ def repropagate_track_with_corrections(
             w_norm=f.w_norm,
             h_norm=f.h_norm,
             visible=f.visible,
+            is_manual=(f.frame_idx in manual_frame_set or f.frame_idx in pos_corr_frames),
         )
         for f in frames
     ]
@@ -377,6 +381,7 @@ def upsert_track_keyframe(
         existing.h_norm = round(safe_h, 4)
         existing.video_time_s = video_time_s
         existing.visible = bool(visible)
+        existing.is_manual = True
         db.add(existing)
         db.commit()
         db.refresh(existing)
@@ -391,6 +396,7 @@ def upsert_track_keyframe(
         w_norm=round(safe_w, 4),
         h_norm=round(safe_h, 4),
         visible=bool(visible),
+        is_manual=True,
     )
     db.add(kf)
     db.commit()

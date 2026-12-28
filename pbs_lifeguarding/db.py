@@ -28,8 +28,16 @@ def create_db_engine(db_path: Path) -> Engine:
 
 
 def init_db(engine: Engine) -> None:
-    """Create all SQLModel tables if they do not exist."""
+    """Create all SQLModel tables if they do not exist and apply lightweight migrations."""
     SQLModel.metadata.create_all(engine)
+    with engine.begin() as conn:
+        cols = {
+            row[1] for row in conn.exec_driver_sql("PRAGMA table_info(track_keyframes)").fetchall()
+        }
+        if cols and "is_manual" not in cols:
+            conn.exec_driver_sql(
+                "ALTER TABLE track_keyframes ADD COLUMN is_manual BOOLEAN NOT NULL DEFAULT 0"
+            )
 
 
 def session_scope(engine: Engine) -> Generator[Session, None, None]:

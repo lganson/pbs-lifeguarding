@@ -116,6 +116,7 @@ class TrackKeyframe(SQLModel, table=True):
     w_norm: float = Field(ge=0.0, le=1.0)
     h_norm: float = Field(ge=0.0, le=1.0)
     visible: bool = True
+    is_manual: bool = False
 
 
 class CanonicalEvent(SQLModel, table=True):
