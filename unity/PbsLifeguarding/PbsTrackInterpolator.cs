@@ -21,6 +21,12 @@ namespace PbsLifeguarding.Unity
             }
 
             List<PbsTrackKeyframe> kfs = track.keyframes;
+            const double BoundaryEpsilonS = 0.05;
+            int lastIdx = kfs.Count - 1;
+            if (videoTimeS < kfs[0].t - BoundaryEpsilonS || videoTimeS > kfs[lastIdx].t + BoundaryEpsilonS)
+            {
+                return false;
+            }
             if (videoTimeS <= kfs[0].t)
             {
                 if (!kfs[0].visible) return false;
@@ -28,7 +34,6 @@ namespace PbsLifeguarding.Unity
                 return true;
             }
 
-            int lastIdx = kfs.Count - 1;
             if (videoTimeS >= kfs[lastIdx].t)
             {
                 if (!kfs[lastIdx].visible) return false;
