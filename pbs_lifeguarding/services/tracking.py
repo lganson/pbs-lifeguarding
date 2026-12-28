@@ -251,6 +251,8 @@ def repropagate_track_with_corrections(
     )
 
     db.exec(delete(TrackKeyframe).where(TrackKeyframe.track_id == track_id))  # type: ignore[arg-type]
+    track.tracker_model = tracking_provider.model_name
+    db.add(track)
     new_rows = [
         TrackKeyframe(
             track_id=track_id,

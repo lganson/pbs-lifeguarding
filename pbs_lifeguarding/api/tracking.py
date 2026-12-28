@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 from sqlmodel import Session
@@ -186,7 +188,7 @@ def correct_track(
 def retrack_track(
     track_id: int,
     request: Request,
-    provider: str | None = None,
+    provider: Literal["interpolated", "opencv-csrt", "sam2"] | None = None,
 ) -> TrackDetailResponse:
     """Re-run tracking from all existing pinned keyframes."""
     settings = _get_settings(request)

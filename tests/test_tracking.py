@@ -379,7 +379,29 @@ def test_opencv_csrt_provider_tracks_with_mocked_cv2(
     fake_cv2.COLOR_RGB2BGR = 4  # type: ignore[attr-defined]
     fake_cv2.cvtColor = lambda img, _code: img  # type: ignore[attr-defined]
 
+    class _FakeArray:
+        shape = (240, 320, 3)
+
+    class _FakeFrame:
+        def to_ndarray(self, format: str = "rgb24") -> _FakeArray:
+            _ = format
+            return _FakeArray()
+
+    class _FakeContainer:
+        def __enter__(self) -> _FakeContainer:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def decode(self, video: int = 0) -> list[_FakeFrame]:
+            _ = video
+            return [_FakeFrame() for _ in range(15)]
+
+    import av as _av
+
     monkeypatch.setitem(sys.modules, "cv2", fake_cv2)  # type: ignore[attr-defined]
+    monkeypatch.setattr(_av, "open", lambda _path: _FakeContainer())  # type: ignore[attr-defined]
 
     provider = OpenCvCsrtTrackingProvider()
     pinned = [
@@ -455,8 +477,10 @@ def test_repropagate_preserves_keyframes_and_retrack_api(
     assert 2 in kfs_after_corr
     assert kfs_after_corr[2]["x_norm"] == 0.12
 
-    # POST /retrack -> 200, missing track -> 404
+    # POST /retrack -> 200, invalid provider -> 422, missing track -> 404
     retrack_resp = api_client.post(f"/api/tracks/{track_id}/retrack")
     assert retrack_resp.status_code == 200
+    assert retrack_resp.json()["track"]["tracker_model"] == "interpolated_local_v1"
     assert len(retrack_resp.json()["keyframes"]) >= 2
+    assert api_client.post(f"/api/tracks/{track_id}/retrack?provider=bogus").status_code == 422
     assert api_client.post("/api/tracks/99999/retrack").status_code == 404

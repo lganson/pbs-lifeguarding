@@ -250,7 +250,10 @@ class OpenCvCsrtTrackingProvider:
             anchors[anchor_frame] = (ax, ay, aw, ah, True)
         for pt in correction_points:
             if pt.label == 1 and pt.frame_idx in frames_bgr:
-                bx, by, bw, bh = _clamp_box(pt.x_norm - aw / 2.0, pt.y_norm - ah / 2.0, aw, ah)
+                ref = anchors.get(pt.frame_idx)
+                rw = ref[2] if ref is not None else aw
+                rh = ref[3] if ref is not None else ah
+                bx, by, bw, bh = _clamp_box(pt.x_norm - rw / 2.0, pt.y_norm - rh / 2.0, rw, rh)
                 anchors[pt.frame_idx] = (bx, by, bw, bh, True)
 
         results_map: dict[int, TrackedFrameBox] = {}
