@@ -285,7 +285,7 @@ def retrack_from_keyframes(
     tracking_provider: TrackingProvider,
     sample_fps: float = 10.0,
 ) -> tuple[Track, list[TrackKeyframe]]:
-    """Re-run tracking using all existing TrackKeyframes as pinned anchors."""
+    """Re-run tracking using manual (is_manual=True) TrackKeyframes as pinned anchors."""
     return repropagate_track_with_corrections(
         db,
         track_id=track_id,

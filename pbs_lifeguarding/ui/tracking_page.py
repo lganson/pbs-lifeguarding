@@ -260,9 +260,9 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                         "outline color=dark size=sm"
                     ).classes("pbs-mono text-xs")
 
-                    ui.checkbox("Event Window Only (±5s)").bind_value(
-                        state, "event_window_only"
-                    ).classes("text-xs")
+                    ui.checkbox("Event Window Only").bind_value(state, "event_window_only").classes(
+                        "text-xs"
+                    )
 
                     ui.number(
                         label="Lead-in (s)",
@@ -315,7 +315,13 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                     if vid is None:
                         return
                     manual_seed = None
-                    if use_seed and isinstance(state["seed_box"], dict):
+                    if use_seed:
+                        if not isinstance(state["seed_box"], dict):
+                            ui.notify(
+                                "Draw a seed box on the video first (use 'Draw Seed Box' mode).",
+                                type="warning",
+                            )
+                            return
                         sb = state["seed_box"]
                         manual_seed = (
                             float(sb["x_norm"]),
