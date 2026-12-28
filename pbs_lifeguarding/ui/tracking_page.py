@@ -36,7 +36,7 @@ from pbs_lifeguarding.services.tracking import (
     retrack_from_keyframes,
     upsert_track_keyframe,
 )
-from pbs_lifeguarding.ui.shell import render_shell
+from pbs_lifeguarding.ui.shell import render_shell, static_asset_url
 
 
 def register_tracking_page(settings: AppSettings, engine: object) -> None:
@@ -45,7 +45,7 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
     @ui.page("/tracking")
     def tracking_page(video_id: int | None = None, event_id: int | None = None) -> None:
         render_shell("/tracking", subtitle="TRACKING QC & RE-PROPAGATION")
-        ui.add_head_html('<script src="/static/tracking_qc.js"></script>')
+        ui.add_head_html(f'<script src="{static_asset_url("tracking_qc.js")}"></script>')
 
         with Session(engine) as db:  # type: ignore[arg-type]
             videos = list(db.exec(select(Video).order_by(Video.id.desc())).all())  # type: ignore[union-attr]
@@ -68,6 +68,7 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
             "event_window_only": initial_event is not None,
             "initial_seek_s": initial_event.start_time_s if initial_event is not None else None,
             "active_only": False,
+            "show_boxes": True,
             "seed_box": None,
             "lead_in_s": 5.0,
             "lead_out_s": 5.0,
@@ -134,6 +135,7 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                         "pendingPoints": state["pending_points"],
                         "toolMode": state["tool_mode"],
                         "activeOnly": bool(state["active_only"]),
+                        "showBoxes": bool(state["show_boxes"]),
                         "seedBox": state["seed_box"],
                     }
                 )
@@ -286,6 +288,18 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                             "lead_out_s", float(e.value) if e.value is not None else 5.0
                         ),
                     ).props("dense outlined").classes("w-24 text-xs")
+
+                    def _toggle_show_boxes(e: Any) -> None:
+                        flag = bool(e.value)
+                        state["show_boxes"] = flag
+                        ui.run_javascript(
+                            f"window.pbsTrackingQc && "
+                            f"window.pbsTrackingQc.setShowBoxes({json.dumps(flag)});"
+                        )
+
+                    ui.checkbox("Show Boxes", value=True, on_change=_toggle_show_boxes).classes(
+                        "text-xs"
+                    )
 
                     def _toggle_active_only(e: Any) -> None:
                         flag = bool(e.value)

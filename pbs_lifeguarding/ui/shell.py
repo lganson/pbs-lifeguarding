@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from nicegui import ui
 
 NAV_ITEMS = [
@@ -10,6 +12,16 @@ NAV_ITEMS = [
     ("Tracking QC", "/tracking"),
     ("Settings", "/settings"),
 ]
+
+_STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+
+
+def static_asset_url(filename: str) -> str:
+    """Return a cache-busted /static/<filename> URL using the file mtime."""
+    asset_path = _STATIC_DIR / filename
+    if asset_path.is_file():
+        return f"/static/{filename}?v={asset_path.stat().st_mtime_ns}"
+    return f"/static/{filename}"
 
 
 def render_shell(active_path: str, subtitle: str = "LOCAL-FIRST RESEARCH WORKBENCH") -> None:

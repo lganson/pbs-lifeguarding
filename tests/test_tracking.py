@@ -566,3 +566,18 @@ def test_manual_keyframe_pin_and_retrack_overwrites_auto_frames(
     mid = min(rt.json()["keyframes"], key=lambda k: abs(k["frame_idx"] - 7))
     assert mid["is_manual"] is False
     assert abs(mid["x_norm"] - 0.30) < 0.08
+
+
+def test_static_asset_url_appends_mtime_version() -> None:
+    """static_asset_url appends ?v=<digits> for existing static files and leaves missing bare."""
+    from pbs_lifeguarding.ui.shell import static_asset_url
+
+    qc_url = static_asset_url("tracking_qc.js")
+    assert qc_url.startswith("/static/tracking_qc.js?v=")
+    assert qc_url.split("?v=", 1)[1].isdigit()
+
+    annot_url = static_asset_url("live_annotator.js")
+    assert annot_url.startswith("/static/live_annotator.js?v=")
+    assert annot_url.split("?v=", 1)[1].isdigit()
+
+    assert static_asset_url("does_not_exist.js") == "/static/does_not_exist.js"

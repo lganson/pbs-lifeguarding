@@ -4,6 +4,7 @@
     tracks: [],
     activeTrackId: null,
     activeOnly: false,
+    showBoxes: true,
     seedBox: null,
     toolMode: "box", // "box" | "seed" | "include" | "exclude"
     correctionMode: 1, // 1 = include (positive), 0 = exclude (negative)
@@ -126,40 +127,42 @@
     const relTop = vRect.top - cRect.top;
     const now = video.currentTime || 0;
 
-    for (const trk of qc.tracks) {
-      const isSelected = trk.id === qc.activeTrackId;
-      if (qc.activeOnly && !isSelected) continue;
-      let box =
-        isSelected && qc.drag && qc.drag.kind !== "seed" && qc.drag.curBox
-          ? qc.drag.curBox
-          : interpolateBox(trk.keyframes, now);
-      if (!box || box.visible === false) continue;
+    if (qc.showBoxes) {
+      for (const trk of qc.tracks) {
+        const isSelected = trk.id === qc.activeTrackId;
+        if (qc.activeOnly && !isSelected) continue;
+        let box =
+          isSelected && qc.drag && qc.drag.kind !== "seed" && qc.drag.curBox
+            ? qc.drag.curBox
+            : interpolateBox(trk.keyframes, now);
+        if (!box || box.visible === false) continue;
 
-      const x = relLeft + box.x_norm * vRect.width;
-      const y = relTop + box.y_norm * vRect.height;
-      const w = box.w_norm * vRect.width;
-      const h = box.h_norm * vRect.height;
+        const x = relLeft + box.x_norm * vRect.width;
+        const y = relTop + box.y_norm * vRect.height;
+        const w = box.w_norm * vRect.width;
+        const h = box.h_norm * vRect.height;
 
-      ctx.lineWidth = isSelected ? 2.5 : 1.5;
-      ctx.strokeStyle = isSelected ? "#facc15" : "#38bdf8";
-      ctx.strokeRect(x, y, w, h);
+        ctx.lineWidth = isSelected ? 2.5 : 1.5;
+        ctx.strokeStyle = isSelected ? "#facc15" : "#38bdf8";
+        ctx.strokeRect(x, y, w, h);
 
-      ctx.fillStyle = isSelected ? "rgba(250, 204, 21, 0.9)" : "rgba(56, 189, 248, 0.85)";
-      const labelText = trk.label || `Track #${trk.id}`;
-      ctx.font = "11px ui-monospace, monospace";
-      const tw = ctx.measureText(labelText).width + 8;
-      ctx.fillRect(x, Math.max(0, y - 16), tw, 16);
-      ctx.fillStyle = "#09090b";
-      ctx.fillText(labelText, x + 4, Math.max(12, y - 4));
+        ctx.fillStyle = isSelected ? "rgba(250, 204, 21, 0.9)" : "rgba(56, 189, 248, 0.85)";
+        const labelText = trk.label || `Track #${trk.id}`;
+        ctx.font = "11px ui-monospace, monospace";
+        const tw = ctx.measureText(labelText).width + 8;
+        ctx.fillRect(x, Math.max(0, y - 16), tw, 16);
+        ctx.fillStyle = "#09090b";
+        ctx.fillText(labelText, x + 4, Math.max(12, y - 4));
 
-      if (isSelected && qc.toolMode === "box") {
-        const corners = getCorners(x, y, w, h);
-        for (const c of Object.values(corners)) {
-          ctx.fillStyle = "#ffffff";
-          ctx.strokeStyle = "#d97706";
-          ctx.lineWidth = 2;
-          ctx.fillRect(c.x - 5, c.y - 5, 10, 10);
-          ctx.strokeRect(c.x - 5, c.y - 5, 10, 10);
+        if (isSelected && qc.toolMode === "box") {
+          const corners = getCorners(x, y, w, h);
+          for (const c of Object.values(corners)) {
+            ctx.fillStyle = "#ffffff";
+            ctx.strokeStyle = "#d97706";
+            ctx.lineWidth = 2;
+            ctx.fillRect(c.x - 5, c.y - 5, 10, 10);
+            ctx.strokeRect(c.x - 5, c.y - 5, 10, 10);
+          }
         }
       }
     }
@@ -285,6 +288,11 @@
         }
         const kind = point.label === 1 ? "+ Include" : "- Exclude";
         setStatus(`Queued ${kind} point @ f${frameIdx} (${point.x_norm}, ${point.y_norm})`);
+        return;
+      }
+
+      if (!qc.showBoxes) {
+        setStatus("Boxes hidden — enable 'Show Boxes' to edit.");
         return;
       }
 
@@ -433,6 +441,7 @@
       qc.activeTrackId = opts.activeTrackId || null;
       qc.pendingPoints = opts.pendingPoints || [];
       if (typeof opts.activeOnly === "boolean") qc.activeOnly = opts.activeOnly;
+      if (typeof opts.showBoxes === "boolean") qc.showBoxes = opts.showBoxes;
       if (opts.seedBox !== undefined) qc.seedBox = opts.seedBox;
       if (opts.toolMode) qc.toolMode = opts.toolMode;
       wireQcListeners();
@@ -440,6 +449,10 @@
     },
     setActiveOnly(flag) {
       qc.activeOnly = !!flag;
+      drawOverlay();
+    },
+    setShowBoxes(flag) {
+      qc.showBoxes = !!flag;
       drawOverlay();
     },
     clearSeedBox() {
