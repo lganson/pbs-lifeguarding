@@ -24,6 +24,7 @@ from pbs_lifeguarding.services.tracking import (
     create_track_for_event,
     delete_track,
     repropagate_track_with_corrections,
+    retrack_from_keyframes,
     upsert_track_keyframe,
 )
 from pbs_lifeguarding.ui.shell import render_shell
@@ -49,6 +50,7 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
             "active_track_id": None,
             "pending_points": [],
             "tool_mode": "box",
+            "tracker_choice": settings.tracking_provider,
         }
 
         with ui.column().classes("w-full max-w-7xl mx-auto px-6 py-6 gap-5"):
@@ -174,13 +176,26 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
 
                     event_selector()
 
+                    ui.select(
+                        options={
+                            "interpolated": "Interpolated (Manual)",
+                            "opencv-csrt": "OpenCV CSRT (Local CPU)",
+                            "sam2": "SAM 2.1 (Local GPU)",
+                        },
+                        value=state["tracker_choice"],
+                        label="Tracker",
+                        on_change=lambda e: state.__setitem__("tracker_choice", str(e.value)),
+                    ).classes("min-w-[200px]")
+
                 async def _generate_track() -> None:
                     vid = state["video_id"]
                     if vid is None:
                         return
                     try:
                         grounding = get_grounding_provider(settings)
-                        tracking = get_tracking_provider(settings)
+                        tracking = get_tracking_provider(
+                            settings, override=str(state["tracker_choice"])
+                        )
                         with Session(engine) as db:  # type: ignore[arg-type]
                             track, _ = create_track_for_event(
                                 db,
@@ -409,7 +424,9 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                                 )
                                 return
                             try:
-                                provider = get_tracking_provider(settings)
+                                provider = get_tracking_provider(
+                                    settings, override=str(state["tracker_choice"])
+                                )
                                 seed_pts = [
                                     TrackSeedPoint(
                                         frame_idx=int(p["frame_idx"]),
@@ -434,11 +451,42 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                             except Exception as exc:
                                 ui.notify(f"Re-propagation failed: {exc}", type="negative")
 
-                        ui.button("Re-propagate Track", on_click=_repropagate).props(
-                            "unelevated color=dark size=sm"
-                        ).classes("pbs-mono text-xs w-fit").set_enabled(
-                            bool(state["active_track_id"] and state["pending_points"])
-                        )
+                        async def _retrack() -> None:
+                            tid = state["active_track_id"]
+                            if tid is None:
+                                ui.notify("Select a track first.", type="warning")
+                                return
+                            try:
+                                provider = get_tracking_provider(
+                                    settings, override=str(state["tracker_choice"])
+                                )
+                                with Session(engine) as db:  # type: ignore[arg-type]
+                                    retrack_from_keyframes(
+                                        db,
+                                        track_id=int(tid),
+                                        tracking_provider=provider,
+                                        sample_fps=get_preset_sample_fps(settings),
+                                    )
+                                tracks_sidebar.refresh()
+                                _sync_js()
+                                ui.notify(
+                                    f"Re-tracked #{tid} with {provider.model_name}.",
+                                    type="positive",
+                                )
+                            except Exception as exc:
+                                ui.notify(f"Re-tracking failed: {exc}", type="negative")
+
+                        with ui.row().classes("items-center gap-2 flex-wrap"):
+                            ui.button("Re-track from Keyframes", on_click=_retrack).props(
+                                "outline color=dark size=sm"
+                            ).classes("pbs-mono text-xs w-fit").set_enabled(
+                                bool(state["active_track_id"])
+                            )
+                            ui.button("Re-propagate Track", on_click=_repropagate).props(
+                                "unelevated color=dark size=sm"
+                            ).classes("pbs-mono text-xs w-fit").set_enabled(
+                                bool(state["active_track_id"] and state["pending_points"])
+                            )
 
                     tracks_sidebar()
 
