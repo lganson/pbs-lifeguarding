@@ -8,6 +8,7 @@ NAV_ITEMS = [
     ("Live Annotate", "/annotate"),
     ("Consensus", "/consensus"),
     ("Tracking QC", "/tracking"),
+    ("Settings", "/settings"),
 ]
 
 

@@ -93,7 +93,7 @@ Always align code, API routes, and SQLModel/SQLite tables with these canonical n
 | `pbs_lifeguarding/providers/` | Pluggable AI provider protocols & backends (`transcription.py`, `consensus.py`, `grounding.py`, `tracking.py`). |
 | `pbs_lifeguarding/services/` | Domain services (`video_ingest.py`, `sessions.py`, `transcription.py`, `irr.py`, `consensus.py`, `tracking.py`, `export.py`). |
 | `pbs_lifeguarding/static/` | Browser-side vanilla JS helpers (`live_annotator.js`, `tracking_qc.js`). |
-| `pbs_lifeguarding/ui/` | NiceGUI UI pages (`videos_page.py`, `annotate_page.py`, `consensus_page.py`, `tracking_page.py`) and shared `AppShell` (`shell.py`). |
+| `pbs_lifeguarding/ui/` | NiceGUI UI pages (`videos_page.py`, `annotate_page.py`, `consensus_page.py`, `tracking_page.py`, `settings_page.py`) and shared `AppShell` (`shell.py`). |
 | `unity/PbsLifeguarding/` | Standalone Unity C# loader, UV interpolator, and eye-tracking AOI hit-test reference scripts. |
 | `tests/` | `pytest` unit and API tests with isolated temporary SQLite/storage fixtures. |
 

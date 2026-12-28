@@ -18,6 +18,7 @@ from pbs_lifeguarding.config import AppSettings
 from pbs_lifeguarding.db import create_db_engine, init_db
 from pbs_lifeguarding.ui.annotate_page import register_annotate_page
 from pbs_lifeguarding.ui.consensus_page import register_consensus_page
+from pbs_lifeguarding.ui.settings_page import register_settings_page
 from pbs_lifeguarding.ui.shell import render_shell
 from pbs_lifeguarding.ui.tracking_page import register_tracking_page
 from pbs_lifeguarding.ui.videos_page import register_videos_page
@@ -51,6 +52,7 @@ def register_ui_pages(settings: AppSettings, engine: object) -> None:
     register_annotate_page(settings, engine)
     register_consensus_page(settings, engine)
     register_tracking_page(settings, engine)
+    register_settings_page(settings, engine)
 
     @ui.page("/")
     def dashboard_page() -> None:
