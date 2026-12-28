@@ -3,10 +3,12 @@
     fps: 30.0,
     tracks: [],
     activeTrackId: null,
-    toolMode: "box", // "box" | "include" | "exclude"
+    activeOnly: false,
+    seedBox: null,
+    toolMode: "box", // "box" | "seed" | "include" | "exclude"
     correctionMode: 1, // 1 = include (positive), 0 = exclude (negative)
     pendingPoints: [],
-    drag: null, // { kind: "draw"|"move"|"resize", handle, startX, startY, origBox, curBox }
+    drag: null, // { kind: "draw"|"move"|"resize"|"seed", handle, startX, startY, origBox, curBox }
   };
 
   function getEls() {
@@ -126,8 +128,9 @@
 
     for (const trk of qc.tracks) {
       const isSelected = trk.id === qc.activeTrackId;
+      if (qc.activeOnly && !isSelected) continue;
       let box =
-        isSelected && qc.drag && qc.drag.curBox
+        isSelected && qc.drag && qc.drag.kind !== "seed" && qc.drag.curBox
           ? qc.drag.curBox
           : interpolateBox(trk.keyframes, now);
       if (!box || box.visible === false) continue;
@@ -162,6 +165,30 @@
     }
 
     const curFrame = Math.round(now * qc.fps);
+    const activeSeed =
+      qc.drag && qc.drag.kind === "seed" && qc.drag.curBox
+        ? { ...qc.drag.curBox, frame_idx: curFrame }
+        : qc.seedBox;
+    if (activeSeed) {
+      const sx = relLeft + activeSeed.x_norm * vRect.width;
+      const sy = relTop + activeSeed.y_norm * vRect.height;
+      const sw = activeSeed.w_norm * vRect.width;
+      const sh = activeSeed.h_norm * vRect.height;
+      ctx.save();
+      ctx.setLineDash([6, 4]);
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = "#22d3ee";
+      ctx.strokeRect(sx, sy, sw, sh);
+      ctx.restore();
+      ctx.fillStyle = "rgba(34, 211, 238, 0.9)";
+      ctx.font = "11px ui-monospace, monospace";
+      const sLabel = `SEED @ f${activeSeed.frame_idx}`;
+      const stw = ctx.measureText(sLabel).width + 8;
+      ctx.fillRect(sx, Math.max(0, sy - 16), stw, 16);
+      ctx.fillStyle = "#09090b";
+      ctx.fillText(sLabel, sx + 4, Math.max(12, sy - 4));
+    }
+
     for (const pt of qc.pendingPoints) {
       if (Math.abs(pt.frame_idx - curFrame) > 3) continue;
       const px = relLeft + pt.x_norm * vRect.width;
@@ -213,11 +240,6 @@
 
     canvas.addEventListener("mousedown", (ev) => {
       if (ev.button !== 0) return;
-      const trk = getActiveTrack();
-      if (!trk) {
-        setStatus("Select or generate a track first.");
-        return;
-      }
       const { nx, ny, vRect } = clientToNorm(ev, video);
       if (
         ev.clientX < vRect.left ||
@@ -225,6 +247,26 @@
         ev.clientY < vRect.top ||
         ev.clientY > vRect.top + vRect.height
       ) {
+        return;
+      }
+
+      const trk = getActiveTrack();
+      if (qc.toolMode === "seed" || (qc.toolMode === "box" && !trk)) {
+        ev.preventDefault();
+        video.pause();
+        qc.drag = {
+          kind: "seed",
+          handle: null,
+          startX: nx,
+          startY: ny,
+          origBox: null,
+          curBox: { x_norm: nx, y_norm: ny, w_norm: 0.01, h_norm: 0.01, visible: true },
+        };
+        return;
+      }
+
+      if (!trk) {
+        setStatus("Select or generate a track first.");
         return;
       }
 
@@ -299,7 +341,7 @@
       if (!qc.drag) return;
       const { nx, ny } = clientToNorm(ev, video);
       const d = qc.drag;
-      if (d.kind === "draw") {
+      if (d.kind === "draw" || d.kind === "seed") {
         const x = Math.min(d.startX, nx);
         const y = Math.min(d.startY, ny);
         const w = Math.abs(nx - d.startX);
@@ -331,12 +373,23 @@
       const d = qc.drag;
       qc.drag = null;
       if (!d.curBox) return;
-      if (d.kind === "draw" && d.curBox.w_norm < 0.015 && d.curBox.h_norm < 0.015) {
+      if ((d.kind === "draw" || d.kind === "seed") && d.curBox.w_norm < 0.015 && d.curBox.h_norm < 0.015) {
         drawOverlay();
         return;
       }
       const frameIdx = Math.max(0, Math.round((video.currentTime || 0) * qc.fps));
-      emitBoxUpdate(frameIdx, clampBox(d.curBox.x_norm, d.curBox.y_norm, d.curBox.w_norm, d.curBox.h_norm), true);
+      const clamped = clampBox(d.curBox.x_norm, d.curBox.y_norm, d.curBox.w_norm, d.curBox.h_norm);
+      if (d.kind === "seed") {
+        qc.seedBox = { frame_idx: frameIdx, ...clamped };
+        if (typeof window.emitEvent === "function") {
+          window.emitEvent("pbs-qc-seed-drawn", qc.seedBox);
+        }
+        setStatus(
+          `Seed box ready @ f${frameIdx} (${clamped.x_norm}, ${clamped.y_norm}, ${clamped.w_norm}x${clamped.h_norm})`
+        );
+      } else {
+        emitBoxUpdate(frameIdx, clamped, true);
+      }
       drawOverlay();
     });
 
@@ -379,8 +432,18 @@
       qc.tracks = opts.tracks || [];
       qc.activeTrackId = opts.activeTrackId || null;
       qc.pendingPoints = opts.pendingPoints || [];
+      if (typeof opts.activeOnly === "boolean") qc.activeOnly = opts.activeOnly;
+      if (opts.seedBox !== undefined) qc.seedBox = opts.seedBox;
       if (opts.toolMode) qc.toolMode = opts.toolMode;
       wireQcListeners();
+      drawOverlay();
+    },
+    setActiveOnly(flag) {
+      qc.activeOnly = !!flag;
+      drawOverlay();
+    },
+    clearSeedBox() {
+      qc.seedBox = null;
       drawOverlay();
     },
     setToolMode(mode) {

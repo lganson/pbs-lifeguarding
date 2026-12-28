@@ -484,3 +484,85 @@ def test_repropagate_preserves_keyframes_and_retrack_api(
     assert len(retrack_resp.json()["keyframes"]) >= 2
     assert api_client.post(f"/api/tracks/{track_id}/retrack?provider=bogus").status_code == 422
     assert api_client.post("/api/tracks/99999/retrack").status_code == 404
+
+
+def test_manual_keyframe_pin_and_retrack_overwrites_auto_frames(
+    api_client: TestClient,
+    synthetic_mp4: Path,
+) -> None:
+    """Re-tracking pins only is_manual=True keyframes and overwrites drifted auto frames."""
+    from pbs_lifeguarding.models import TrackKeyframe
+
+    with synthetic_mp4.open("rb") as f:
+        vid_resp = api_client.post(
+            "/api/videos/upload",
+            files={"file": ("pin_clip.mp4", f, "video/mp4")},
+            data={"normalize_cfr": "false"},
+        )
+    assert vid_resp.status_code == 201
+    video_id = vid_resp.json()["id"]
+
+    api_client.app.state.grounding_provider = HeuristicGroundingProvider()  # type: ignore[union-attr]
+    api_client.app.state.tracking_provider = InterpolatedTrackingProvider()  # type: ignore[union-attr]
+
+    gen_resp = api_client.post(
+        f"/api/videos/{video_id}/tracks/generate",
+        json={"label": "plotter_head", "full_video": True},
+    )
+    assert gen_resp.status_code == 201
+    track_id = gen_resp.json()["track"]["id"]
+    assert all(k["is_manual"] is False for k in gen_resp.json()["keyframes"])
+
+    # Pin frames 2 and 12 via PUT -> is_manual=True
+    p1 = api_client.put(
+        f"/api/tracks/{track_id}/keyframes/2",
+        json={"x_norm": 0.10, "y_norm": 0.10, "w_norm": 0.20, "h_norm": 0.20, "visible": True},
+    )
+    p2 = api_client.put(
+        f"/api/tracks/{track_id}/keyframes/12",
+        json={"x_norm": 0.50, "y_norm": 0.50, "w_norm": 0.20, "h_norm": 0.20, "visible": True},
+    )
+    assert p1.status_code == 200 and p1.json()["is_manual"] is True
+    assert p2.status_code == 200 and p2.json()["is_manual"] is True
+
+    # Simulate a drifted auto keyframe at frame 7 (is_manual=False)
+    engine = api_client.app.state.engine  # type: ignore[union-attr]
+    with Session(engine) as db:
+        from sqlmodel import select
+
+        kf7 = db.exec(
+            select(TrackKeyframe).where(
+                TrackKeyframe.track_id == track_id,
+                TrackKeyframe.frame_idx == 7,
+            )
+        ).first()
+        if kf7 is not None:
+            kf7.x_norm = 0.79
+            kf7.y_norm = 0.79
+            kf7.is_manual = False
+            db.add(kf7)
+        else:
+            db.add(
+                TrackKeyframe(
+                    track_id=track_id,
+                    frame_idx=7,
+                    video_time_s=round(7 / 30.0, 4),
+                    x_norm=0.79,
+                    y_norm=0.79,
+                    w_norm=0.20,
+                    h_norm=0.20,
+                    visible=True,
+                    is_manual=False,
+                )
+            )
+        db.commit()
+
+    # Re-track -> pins frames 2 and 12 only; frame 7 interpolated back to midpoint (0.30, 0.30)
+    rt = api_client.post(f"/api/tracks/{track_id}/retrack")
+    assert rt.status_code == 200
+    kfs = {k["frame_idx"]: k for k in rt.json()["keyframes"]}
+    assert kfs[2]["is_manual"] is True and kfs[2]["x_norm"] == 0.10
+    assert kfs[12]["is_manual"] is True and kfs[12]["x_norm"] == 0.50
+    mid = min(rt.json()["keyframes"], key=lambda k: abs(k["frame_idx"] - 7))
+    assert mid["is_manual"] is False
+    assert abs(mid["x_norm"] - 0.30) < 0.08
