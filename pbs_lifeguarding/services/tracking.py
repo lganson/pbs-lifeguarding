@@ -24,6 +24,10 @@ class TrackNotFoundError(LookupError):
     """Raised when a Track cannot be found."""
 
 
+class TrackKeyframeNotFoundError(LookupError):
+    """Raised when a TrackKeyframe cannot be found for a track/frame."""
+
+
 class VideoTrackMissingError(LookupError):
     """Raised when the target Video cannot be found."""
 
@@ -296,4 +300,84 @@ def delete_track(db: Session, track_id: int) -> None:
 
     db.exec(delete(TrackKeyframe).where(TrackKeyframe.track_id == track_id))  # type: ignore[arg-type]
     db.delete(track)
+    db.commit()
+
+
+def upsert_track_keyframe(
+    db: Session,
+    *,
+    track_id: int,
+    frame_idx: int,
+    x_norm: float,
+    y_norm: float,
+    w_norm: float,
+    h_norm: float,
+    visible: bool = True,
+) -> TrackKeyframe:
+    """Insert or update a normalized TrackKeyframe at frame_idx."""
+    track = db.get(Track, track_id)
+    if track is None:
+        raise TrackNotFoundError(f"Track {track_id} not found")
+    video = db.get(Video, track.video_id)
+    if video is None:
+        raise VideoTrackMissingError(f"Video {track.video_id} not found")
+
+    max_frame = max(0, video.frame_count - 1)
+    safe_frame = max(0, min(max_frame, int(frame_idx)))
+    safe_w = max(0.01, min(1.0, float(w_norm)))
+    safe_h = max(0.01, min(1.0, float(h_norm)))
+    safe_x = max(0.0, min(1.0 - safe_w, float(x_norm)))
+    safe_y = max(0.0, min(1.0 - safe_h, float(y_norm)))
+    video_time_s = round(safe_frame / max(1.0, video.fps), 4)
+
+    existing = db.exec(
+        select(TrackKeyframe).where(
+            TrackKeyframe.track_id == track_id,
+            TrackKeyframe.frame_idx == safe_frame,
+        )
+    ).first()
+    if existing is not None:
+        existing.x_norm = round(safe_x, 4)
+        existing.y_norm = round(safe_y, 4)
+        existing.w_norm = round(safe_w, 4)
+        existing.h_norm = round(safe_h, 4)
+        existing.video_time_s = video_time_s
+        existing.visible = bool(visible)
+        db.add(existing)
+        db.commit()
+        db.refresh(existing)
+        return existing
+
+    kf = TrackKeyframe(
+        track_id=track_id,
+        frame_idx=safe_frame,
+        video_time_s=video_time_s,
+        x_norm=round(safe_x, 4),
+        y_norm=round(safe_y, 4),
+        w_norm=round(safe_w, 4),
+        h_norm=round(safe_h, 4),
+        visible=bool(visible),
+    )
+    db.add(kf)
+    db.commit()
+    db.refresh(kf)
+    return kf
+
+
+def delete_track_keyframe(db: Session, *, track_id: int, frame_idx: int) -> None:
+    """Delete a TrackKeyframe at frame_idx for a Track."""
+    track = db.get(Track, track_id)
+    if track is None:
+        raise TrackNotFoundError(f"Track {track_id} not found")
+    existing = db.exec(
+        select(TrackKeyframe).where(
+            TrackKeyframe.track_id == track_id,
+            TrackKeyframe.frame_idx == int(frame_idx),
+        )
+    ).first()
+    if existing is None:
+        raise TrackKeyframeNotFoundError(
+            f"TrackKeyframe at frame {frame_idx} not found for track {track_id}"
+        )
+    db.delete(existing)
     db.commit()
