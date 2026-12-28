@@ -144,6 +144,7 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                     def _on_video_change(e: Any) -> None:
                         state["video_id"] = e.value
                         state["event_id"] = None
+                        state["event_window_only"] = False
                         state["active_track_id"] = None
                         state["pending_points"] = []
                         if e.value is not None:
@@ -210,10 +211,8 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
 
                     event_selector()
 
-                    ui.checkbox(
-                        "Event Window Only (±5s)",
-                        value=bool(state["event_window_only"]),
-                        on_change=lambda e: state.__setitem__("event_window_only", bool(e.value)),
+                    ui.checkbox("Event Window Only (±5s)").bind_value(
+                        state, "event_window_only"
                     ).classes("text-xs")
 
                     ui.select(
@@ -614,6 +613,10 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                                             ui.button("Del", on_click=_del_kf).props(
                                                 "flat dense size=sm color=negative"
                                             ).classes("pbs-mono text-[10px]")
+                                if len(active_kfs_list) > 40:
+                                    ui.label(
+                                        f"Showing first 40 of {len(active_kfs_list)} keyframes."
+                                    ).classes("text-[10px] text-zinc-400 pt-1")
 
                         ui.separator()
                         ui.label(f"PENDING CORRECTIONS ({len(state['pending_points'])})").classes(
