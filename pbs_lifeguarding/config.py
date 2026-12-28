@@ -54,3 +54,44 @@ class AppSettings(BaseSettings):
             self.db_path.parent,
         ):
             path.mkdir(parents=True, exist_ok=True)
+
+
+def save_settings_to_env(settings: AppSettings, env_path: Path = Path(".env")) -> None:
+    """Persist managed PBS_* provider settings to .env while preserving other lines."""
+    managed: dict[str, str | None] = {
+        "PBS_HARDWARE_PRESET": settings.hardware_preset,
+        "PBS_ASR_PROVIDER": settings.asr_provider,
+        "PBS_CONSENSUS_PROVIDER": settings.consensus_provider,
+        "PBS_OLLAMA_BASE_URL": settings.ollama_base_url,
+        "PBS_LLM_MODEL": settings.llm_model,
+        "PBS_GROUNDING_PROVIDER": settings.grounding_provider,
+        "PBS_TRACKING_PROVIDER": settings.tracking_provider,
+        "PBS_TRACKING_SAMPLE_FPS": (
+            str(settings.tracking_sample_fps) if settings.tracking_sample_fps is not None else None
+        ),
+        "PBS_SAM2_CHECKPOINT": settings.sam2_checkpoint,
+    }
+
+    existing_lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
+    seen: set[str] = set()
+    updated_lines: list[str] = []
+
+    for line in existing_lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in line:
+            updated_lines.append(line)
+            continue
+        key = line.split("=", 1)[0].strip()
+        if key in managed:
+            seen.add(key)
+            val = managed[key]
+            if val is not None and val != "":
+                updated_lines.append(f"{key}={val}")
+        else:
+            updated_lines.append(line)
+
+    for key, val in managed.items():
+        if key not in seen and val is not None and val != "":
+            updated_lines.append(f"{key}={val}")
+
+    env_path.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
