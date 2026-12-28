@@ -26,7 +26,7 @@ from pbs_lifeguarding.services.transcription import (
     run_transcription_job,
     update_transcript_segment,
 )
-from pbs_lifeguarding.ui.shell import render_shell
+from pbs_lifeguarding.ui.shell import render_shell, static_asset_url
 
 
 def register_annotate_page(settings: AppSettings, engine: object) -> None:
@@ -35,7 +35,7 @@ def register_annotate_page(settings: AppSettings, engine: object) -> None:
     @ui.page("/annotate")
     def annotate_page(video_id: int | None = None, session_id: int | None = None) -> None:
         render_shell("/annotate", subtitle="LIVE EXPERT ANNOTATION & TELEMETRY")
-        ui.add_head_html('<script src="/static/live_annotator.js"></script>')
+        ui.add_head_html(f'<script src="{static_asset_url("live_annotator.js")}"></script>')
 
         with Session(engine) as db:  # type: ignore[arg-type]
             videos = list(db.exec(select(Video).order_by(Video.id.desc())).all())  # type: ignore[union-attr]
