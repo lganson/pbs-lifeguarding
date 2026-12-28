@@ -15,6 +15,7 @@ from pbs_lifeguarding.models import (
 )
 from pbs_lifeguarding.providers.grounding import GroundingProvider
 from pbs_lifeguarding.providers.tracking import (
+    TrackedFrameBox,
     TrackingProvider,
     TrackSeedPoint,
 )
@@ -223,6 +224,19 @@ def repropagate_track_with_corrections(
         anchor_frame = start_frame
         anchor_box = (0.42, 0.42, 0.14, 0.20)
 
+    pinned = [
+        TrackedFrameBox(
+            frame_idx=k.frame_idx,
+            video_time_s=k.video_time_s,
+            x_norm=k.x_norm,
+            y_norm=k.y_norm,
+            w_norm=k.w_norm,
+            h_norm=k.h_norm,
+            visible=k.visible,
+        )
+        for k in existing_kfs
+    ]
+
     media_path = Path(video.processed_path or video.raw_path)
     frames = tracking_provider.track_bidirectional(
         media_path,
@@ -232,6 +246,7 @@ def repropagate_track_with_corrections(
         anchor_frame=anchor_frame,
         anchor_box=anchor_box,
         correction_points=correction_points,
+        pinned_keyframes=pinned,
         sample_fps=sample_fps,
     )
 
@@ -255,6 +270,23 @@ def repropagate_track_with_corrections(
     for kf in new_rows:
         db.refresh(kf)
     return track, new_rows
+
+
+def retrack_from_keyframes(
+    db: Session,
+    *,
+    track_id: int,
+    tracking_provider: TrackingProvider,
+    sample_fps: float = 10.0,
+) -> tuple[Track, list[TrackKeyframe]]:
+    """Re-run tracking using all existing TrackKeyframes as pinned anchors."""
+    return repropagate_track_with_corrections(
+        db,
+        track_id=track_id,
+        tracking_provider=tracking_provider,
+        correction_points=(),
+        sample_fps=sample_fps,
+    )
 
 
 def list_video_tracks(db: Session, video_id: int) -> list[Track]:

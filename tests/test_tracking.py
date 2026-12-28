@@ -298,3 +298,165 @@ def test_upsert_and_delete_track_keyframe_api(
     # Delete keyframe at frame 5 -> 204, second delete -> 404
     assert api_client.delete(f"/api/tracks/{track_id}/keyframes/5").status_code == 204
     assert api_client.delete(f"/api/tracks/{track_id}/keyframes/5").status_code == 404
+
+
+def test_interpolated_tracker_preserves_pinned_keyframes_and_visibility() -> None:
+    """InterpolatedTrackingProvider preserves pinned_keyframes including visible=False."""
+    from pbs_lifeguarding.providers.tracking import TrackedFrameBox, TrackSeedPoint
+
+    provider = InterpolatedTrackingProvider()
+    pinned = [
+        TrackedFrameBox(
+            frame_idx=0,
+            video_time_s=0.0,
+            x_norm=0.1,
+            y_norm=0.1,
+            w_norm=0.2,
+            h_norm=0.2,
+            visible=True,
+        ),
+        TrackedFrameBox(
+            frame_idx=6,
+            video_time_s=0.2,
+            x_norm=0.4,
+            y_norm=0.4,
+            w_norm=0.2,
+            h_norm=0.2,
+            visible=False,
+        ),
+        TrackedFrameBox(
+            frame_idx=12,
+            video_time_s=0.4,
+            x_norm=0.6,
+            y_norm=0.5,
+            w_norm=0.2,
+            h_norm=0.2,
+            visible=True,
+        ),
+    ]
+    out = provider.track_bidirectional(
+        Path("unused.mp4"),
+        fps=30.0,
+        start_frame=0,
+        end_frame=12,
+        anchor_frame=0,
+        anchor_box=(0.1, 0.1, 0.2, 0.2),
+        correction_points=[TrackSeedPoint(frame_idx=10, x_norm=0.7, y_norm=0.6, label=1)],
+        pinned_keyframes=pinned,
+        sample_fps=10.0,
+    )
+    by_frame = {b.frame_idx: b for b in out}
+    assert by_frame[6].visible is False
+    assert by_frame[12].x_norm == 0.6
+    assert by_frame[12].visible is True
+
+
+def test_opencv_csrt_provider_tracks_with_mocked_cv2(
+    synthetic_mp4: Path,
+    monkeypatch: object,
+) -> None:
+    """OpenCvCsrtTrackingProvider decodes frames with PyAV and tracks bi-directionally."""
+    import sys
+    import types
+
+    from pbs_lifeguarding.providers.tracking import OpenCvCsrtTrackingProvider, TrackedFrameBox
+
+    class _FakeTracker:
+        def __init__(self) -> None:
+            self._box: tuple[int, int, int, int] = (0, 0, 10, 10)
+
+        def init(self, _frame: object, box: tuple[int, int, int, int]) -> bool:
+            self._box = box
+            return True
+
+        def update(self, _frame: object) -> tuple[bool, tuple[float, float, float, float]]:
+            x, y, w, h = self._box
+            self._box = (x + 2, y + 1, w, h)
+            return True, (float(self._box[0]), float(self._box[1]), float(w), float(h))
+
+    fake_cv2 = types.ModuleType("cv2")
+    fake_cv2.TrackerCSRT_create = _FakeTracker  # type: ignore[attr-defined]
+    fake_cv2.COLOR_RGB2BGR = 4  # type: ignore[attr-defined]
+    fake_cv2.cvtColor = lambda img, _code: img  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "cv2", fake_cv2)  # type: ignore[attr-defined]
+
+    provider = OpenCvCsrtTrackingProvider()
+    pinned = [
+        TrackedFrameBox(
+            frame_idx=7,
+            video_time_s=round(7 / 30.0, 4),
+            x_norm=0.25,
+            y_norm=0.25,
+            w_norm=0.20,
+            h_norm=0.20,
+            visible=True,
+        )
+    ]
+    out = provider.track_bidirectional(
+        synthetic_mp4,
+        fps=30.0,
+        start_frame=0,
+        end_frame=14,
+        anchor_frame=7,
+        anchor_box=(0.25, 0.25, 0.20, 0.20),
+        pinned_keyframes=pinned,
+        sample_fps=15.0,
+    )
+    assert len(out) >= 3
+    by_frame = {b.frame_idx: b for b in out}
+    assert by_frame[7].x_norm == 0.25
+    assert by_frame[7].y_norm == 0.25
+    for b in out:
+        assert 0.0 <= b.x_norm <= 1.0
+        assert 0.0 <= b.y_norm <= 1.0
+        assert 0.0 < b.w_norm <= 1.0
+        assert 0.0 < b.h_norm <= 1.0
+
+
+def test_repropagate_preserves_keyframes_and_retrack_api(
+    api_client: TestClient,
+    synthetic_mp4: Path,
+) -> None:
+    """POST /correct preserves pinned keyframes; POST /retrack re-runs from keyframes."""
+    with synthetic_mp4.open("rb") as f:
+        vid_resp = api_client.post(
+            "/api/videos/upload",
+            files={"file": ("retrack_clip.mp4", f, "video/mp4")},
+            data={"normalize_cfr": "false"},
+        )
+    assert vid_resp.status_code == 201
+    video_id = vid_resp.json()["id"]
+
+    api_client.app.state.grounding_provider = HeuristicGroundingProvider()  # type: ignore[union-attr]
+    api_client.app.state.tracking_provider = InterpolatedTrackingProvider()  # type: ignore[union-attr]
+
+    gen_resp = api_client.post(
+        f"/api/videos/{video_id}/tracks/generate",
+        json={"label": "runner", "full_video": True},
+    )
+    assert gen_resp.status_code == 201
+    track_id = gen_resp.json()["track"]["id"]
+
+    # Pin a manual keyframe at frame 2 with a distinct position
+    put_resp = api_client.put(
+        f"/api/tracks/{track_id}/keyframes/2",
+        json={"x_norm": 0.12, "y_norm": 0.15, "w_norm": 0.18, "h_norm": 0.22, "visible": True},
+    )
+    assert put_resp.status_code == 200
+
+    # Apply a correction at frame 12 -> frame 2 manual keyframe must be preserved
+    corr_resp = api_client.post(
+        f"/api/tracks/{track_id}/correct",
+        json={"points": [{"frame_idx": 12, "x_norm": 0.70, "y_norm": 0.65, "label": 1}]},
+    )
+    assert corr_resp.status_code == 200
+    kfs_after_corr = {k["frame_idx"]: k for k in corr_resp.json()["keyframes"]}
+    assert 2 in kfs_after_corr
+    assert kfs_after_corr[2]["x_norm"] == 0.12
+
+    # POST /retrack -> 200, missing track -> 404
+    retrack_resp = api_client.post(f"/api/tracks/{track_id}/retrack")
+    assert retrack_resp.status_code == 200
+    assert len(retrack_resp.json()["keyframes"]) >= 2
+    assert api_client.post("/api/tracks/99999/retrack").status_code == 404

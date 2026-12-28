@@ -25,6 +25,7 @@ from pbs_lifeguarding.services.tracking import (
     get_track_with_keyframes,
     list_video_tracks,
     repropagate_track_with_corrections,
+    retrack_from_keyframes,
     upsert_track_keyframe,
 )
 
@@ -86,9 +87,11 @@ def _resolve_grounding(request: Request) -> GroundingProvider:
     return injected if injected is not None else get_grounding_provider(_get_settings(request))
 
 
-def _resolve_tracking(request: Request) -> TrackingProvider:
+def _resolve_tracking(request: Request, *, provider: str | None = None) -> TrackingProvider:
     injected: TrackingProvider | None = getattr(request.app.state, "tracking_provider", None)
-    return injected if injected is not None else get_tracking_provider(_get_settings(request))
+    if injected is not None and provider is None:
+        return injected
+    return get_tracking_provider(_get_settings(request), override=provider)
 
 
 @router.post(
@@ -177,6 +180,32 @@ def correct_track(
             return TrackDetailResponse(track=track, keyframes=keyframes)
         except (TrackNotFoundError, VideoTrackMissingError) as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.post("/api/tracks/{track_id}/retrack", response_model=TrackDetailResponse)
+def retrack_track(
+    track_id: int,
+    request: Request,
+    provider: str | None = None,
+) -> TrackDetailResponse:
+    """Re-run tracking from all existing pinned keyframes."""
+    settings = _get_settings(request)
+    tracking = _resolve_tracking(request, provider=provider)
+    with Session(_get_engine(request)) as db:
+        try:
+            track, keyframes = retrack_from_keyframes(
+                db,
+                track_id=track_id,
+                tracking_provider=tracking,
+                sample_fps=get_preset_sample_fps(settings),
+            )
+            return TrackDetailResponse(track=track, keyframes=keyframes)
+        except (TrackNotFoundError, VideoTrackMissingError) as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+            ) from exc
 
 
 @router.delete("/api/tracks/{track_id}", status_code=status.HTTP_204_NO_CONTENT)

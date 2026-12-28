@@ -18,6 +18,7 @@ dependencies = [
 [project.optional-dependencies]
 asr = ["faster-whisper>=1.1.0"]
 vision = ["torch>=2.4.0", "transformers>=4.46.0", "pillow>=10.4.0"]
+tracking = ["opencv-contrib-python-headless>=4.10.0"]
 
 [dependency-groups]
 dev = [
@@ -61,6 +62,8 @@ module = [
     "transformers.*",
     "sam2",
     "sam2.*",
+    "cv2",
+    "cv2.*",
     "faster_whisper",
     "faster_whisper.*",
 ]
