@@ -291,6 +291,11 @@
         return;
       }
 
+      if (!qc.showBoxes) {
+        setStatus("Boxes hidden — enable 'Show Boxes' to edit.");
+        return;
+      }
+
       ev.preventDefault();
       video.pause();
       const cRect = canvas.getBoundingClientRect();
