@@ -67,6 +67,10 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
             "tracker_choice": settings.tracking_provider,
             "event_window_only": initial_event is not None,
             "initial_seek_s": initial_event.start_time_s if initial_event is not None else None,
+            "active_only": False,
+            "seed_box": None,
+            "lead_in_s": 5.0,
+            "lead_out_s": 5.0,
         }
 
         with ui.column().classes("w-full max-w-7xl mx-auto px-6 py-6 gap-5"):
@@ -129,6 +133,8 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                         "activeTrackId": state["active_track_id"],
                         "pendingPoints": state["pending_points"],
                         "toolMode": state["tool_mode"],
+                        "activeOnly": bool(state["active_only"]),
+                        "seedBox": state["seed_box"],
                     }
                 )
                 ui.run_javascript(
@@ -147,6 +153,7 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                         state["event_window_only"] = False
                         state["active_track_id"] = None
                         state["pending_points"] = []
+                        state["seed_box"] = None
                         if e.value is not None:
                             ui.run_javascript(
                                 f"window.pbsTrackingQc && "
@@ -211,8 +218,85 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
 
                     event_selector()
 
+                    async def _next_untracked() -> None:
+                        vid = state["video_id"]
+                        if vid is None:
+                            return
+                        with Session(engine) as db:  # type: ignore[arg-type]
+                            untracked = list(
+                                db.exec(
+                                    select(CanonicalEvent)
+                                    .where(
+                                        CanonicalEvent.video_id == int(vid),
+                                        CanonicalEvent.track_id == None,  # noqa: E711
+                                    )
+                                    .order_by(CanonicalEvent.start_time_s)  # type: ignore[arg-type]
+                                ).all()
+                            )
+                        if not untracked:
+                            ui.notify("All events on this video have tracks!", type="positive")
+                            return
+                        cur_eid = state["event_id"]
+                        target_ev = untracked[0]
+                        if cur_eid is not None:
+                            for idx, ev in enumerate(untracked):
+                                if ev.id == cur_eid and idx + 1 < len(untracked):
+                                    target_ev = untracked[idx + 1]
+                                    break
+                        state["event_id"] = target_ev.id
+                        state["event_window_only"] = True
+                        state["active_track_id"] = target_ev.track_id
+                        state["seed_box"] = None
+                        ui.run_javascript(
+                            f"window.pbsTrackingQc && "
+                            f"window.pbsTrackingQc.seekTo({float(target_ev.start_time_s)});"
+                        )
+                        event_selector.refresh()
+                        timeline_strip.refresh()
+                        tracks_sidebar.refresh()
+                        _sync_js()
+
+                    ui.button("Next Untracked Event", on_click=_next_untracked).props(
+                        "outline color=dark size=sm"
+                    ).classes("pbs-mono text-xs")
+
                     ui.checkbox("Event Window Only (±5s)").bind_value(
                         state, "event_window_only"
+                    ).classes("text-xs")
+
+                    ui.number(
+                        label="Lead-in (s)",
+                        value=state["lead_in_s"],
+                        min=0.0,
+                        max=30.0,
+                        step=1.0,
+                        format="%.1f",
+                        on_change=lambda e: state.__setitem__(
+                            "lead_in_s", float(e.value) if e.value is not None else 5.0
+                        ),
+                    ).props("dense outlined").classes("w-24 text-xs")
+                    ui.number(
+                        label="Lead-out (s)",
+                        value=state["lead_out_s"],
+                        min=0.0,
+                        max=30.0,
+                        step=1.0,
+                        format="%.1f",
+                        on_change=lambda e: state.__setitem__(
+                            "lead_out_s", float(e.value) if e.value is not None else 5.0
+                        ),
+                    ).props("dense outlined").classes("w-24 text-xs")
+
+                    def _toggle_active_only(e: Any) -> None:
+                        flag = bool(e.value)
+                        state["active_only"] = flag
+                        ui.run_javascript(
+                            f"window.pbsTrackingQc && "
+                            f"window.pbsTrackingQc.setActiveOnly({json.dumps(flag)});"
+                        )
+
+                    ui.checkbox(
+                        "Show Active Track Only", value=False, on_change=_toggle_active_only
                     ).classes("text-xs")
 
                     ui.select(
@@ -226,10 +310,20 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                         on_change=lambda e: state.__setitem__("tracker_choice", str(e.value)),
                     ).classes("min-w-[200px]")
 
-                async def _generate_track() -> None:
+                async def _generate_track(*, use_seed: bool = False) -> None:
                     vid = state["video_id"]
                     if vid is None:
                         return
+                    manual_seed = None
+                    if use_seed and isinstance(state["seed_box"], dict):
+                        sb = state["seed_box"]
+                        manual_seed = (
+                            float(sb["x_norm"]),
+                            float(sb["y_norm"]),
+                            float(sb["w_norm"]),
+                            float(sb["h_norm"]),
+                            int(sb["frame_idx"]),
+                        )
                     try:
                         grounding = get_grounding_provider(settings)
                         tracking = get_tracking_provider(
@@ -245,11 +339,19 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                                 grounding_provider=grounding,
                                 tracking_provider=tracking,
                                 event_id=state["event_id"],
+                                manual_seed=manual_seed,
                                 full_video=use_full,
+                                lead_in_s=float(state["lead_in_s"]),
+                                lead_out_s=float(state["lead_out_s"]),
                                 sample_fps=get_preset_sample_fps(settings),
                             )
                         state["active_track_id"] = track.id
                         state["pending_points"] = []
+                        state["seed_box"] = None
+                        state["tool_mode"] = "box"
+                        ui.run_javascript(
+                            "window.pbsTrackingQc && window.pbsTrackingQc.clearSeedBox();"
+                        )
                         timeline_strip.refresh()
                         tracks_sidebar.refresh()
                         _sync_js()
@@ -259,9 +361,15 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                     except Exception as exc:
                         ui.notify(f"Track generation failed: {exc}", type="negative")
 
-                ui.button("Generate Track", on_click=_generate_track).props(
-                    "unelevated color=dark"
-                ).classes("pbs-mono text-xs")
+                with ui.row().classes("items-center gap-2 flex-wrap"):
+                    ui.button(
+                        "Track Drawn Box",
+                        on_click=lambda: _generate_track(use_seed=True),
+                    ).props("unelevated color=primary").classes("pbs-mono text-xs")
+                    ui.button(
+                        "Generate Track",
+                        on_click=lambda: _generate_track(use_seed=False),
+                    ).props("unelevated color=dark").classes("pbs-mono text-xs")
 
                 async def _export_json() -> None:
                     vid = state["video_id"]
@@ -354,6 +462,7 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                             ui.toggle(
                                 {
                                     "box": "Draw / Edit Box",
+                                    "seed": "Draw Seed Box",
                                     "include": "+ Include Point",
                                     "exclude": "- Exclude Point",
                                 },
@@ -447,13 +556,15 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                         for kf in active_kfs:
                             kx = max(0.0, min(99.0, (kf.video_time_s / duration_s) * 100.0))
                             color = "#16a34a" if kf.visible else "#ef4444"
+                            sz = "11px" if kf.is_manual else "7px"
                             items_html += (
                                 f'<button type="button" '
-                                f'title="Keyframe f{kf.frame_idx} ({kf.video_time_s:.2f}s)" '
+                                f'title="Keyframe f{kf.frame_idx} ({kf.video_time_s:.2f}s)'
+                                f'{" [PIN]" if kf.is_manual else ""}" '
                                 f'onclick="window.pbsTrackingQc && '
                                 f'window.pbsTrackingQc.seekTo({kf.video_time_s});" '
                                 f'style="position:absolute;top:50%;left:{kx:.2f}%;'
-                                f"transform:translate(-50%,-50%);width:8px;height:8px;"
+                                f"transform:translate(-50%,-50%);width:{sz};height:{sz};"
                                 f"border-radius:999px;border:1px solid #fff;"
                                 f'background:{color};cursor:pointer;padding:0;"></button>'
                             )
@@ -572,12 +683,14 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                             ):
                                 for kf in active_kfs_list[:40]:
                                     vis_tag = "VIS" if kf.visible else "HID"
+                                    pin_tag = " [PIN]" if kf.is_manual else ""
                                     with ui.row().classes(
                                         "w-full items-center justify-between px-2 py-1 "
                                         "border border-zinc-200 rounded-sm"
                                     ):
                                         ui.label(
-                                            f"f{kf.frame_idx} ({kf.video_time_s:.2f}s) [{vis_tag}]"
+                                            f"f{kf.frame_idx} ({kf.video_time_s:.2f}s) "
+                                            f"[{vis_tag}]{pin_tag}"
                                         ).classes("pbs-mono text-[11px] text-zinc-700")
                                         with ui.row().classes("gap-1"):
                                             ui.button(
@@ -754,7 +867,17 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                 seek_t = float(state["initial_seek_s"])
                 ui.run_javascript(f"window.pbsTrackingQc && window.pbsTrackingQc.seekTo({seek_t});")
 
+        def _on_qc_seed_drawn(e: Any) -> None:
+            if isinstance(e.args, dict):
+                state["seed_box"] = dict(e.args)
+                ui.notify(
+                    f"Seed box drawn @ frame {int(e.args['frame_idx'])}. "
+                    "Click 'Track Drawn Box' to track.",
+                    type="info",
+                )
+
         ui.on("pbs-qc-box-updated", _on_qc_box_updated)
+        ui.on("pbs-qc-seed-drawn", _on_qc_seed_drawn)
         ui.on("pbs-qc-delete-keyframe", _on_qc_delete_keyframe)
         ui.on("pbs-qc-point", _on_qc_point)
         ui.timer(0.15, _initial_sync, once=True)
