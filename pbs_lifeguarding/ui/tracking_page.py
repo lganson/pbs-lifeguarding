@@ -24,6 +24,7 @@ from pbs_lifeguarding.services.tracking import (
     create_track_for_event,
     delete_track,
     repropagate_track_with_corrections,
+    upsert_track_keyframe,
 )
 from pbs_lifeguarding.ui.shell import render_shell
 
@@ -47,7 +48,7 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
             "event_id": None,
             "active_track_id": None,
             "pending_points": [],
-            "correction_mode": 1,
+            "tool_mode": "box",
         }
 
         with ui.column().classes("w-full max-w-7xl mx-auto px-6 py-6 gap-5"):
@@ -109,6 +110,7 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                         "tracks": tracks_payload,
                         "activeTrackId": state["active_track_id"],
                         "pendingPoints": state["pending_points"],
+                        "toolMode": state["tool_mode"],
                     }
                 )
                 ui.run_javascript(
@@ -283,18 +285,37 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                                 ).props("outline color=dark size=sm").classes("pbs-mono text-xs")
 
                         def _set_mode(e: Any) -> None:
-                            mode = 1 if e.value == "positive" else 0
-                            state["correction_mode"] = mode
+                            mode = str(e.value or "box")
+                            state["tool_mode"] = mode
                             ui.run_javascript(
                                 f"window.pbsTrackingQc && "
-                                f"window.pbsTrackingQc.setCorrectionMode({mode});"
+                                f"window.pbsTrackingQc.setToolMode({json.dumps(mode)});"
                             )
 
-                        ui.toggle(
-                            {"positive": "+ Positive Click", "negative": "- Negative Click"},
-                            value="positive",
-                            on_change=_set_mode,
-                        ).props("dense no-caps").classes("pbs-mono text-xs")
+                        with ui.row().classes("items-center gap-2 flex-wrap"):
+                            ui.toggle(
+                                {
+                                    "box": "Draw / Edit Box",
+                                    "include": "+ Include Point",
+                                    "exclude": "- Exclude Point",
+                                },
+                                value="box",
+                                on_change=_set_mode,
+                            ).props("dense no-caps").classes("pbs-mono text-xs")
+
+                            ui.button(
+                                "Toggle Visible",
+                                on_click=lambda: ui.run_javascript(
+                                    "window.pbsTrackingQc && "
+                                    "window.pbsTrackingQc.toggleVisibility();"
+                                ),
+                            ).props("outline color=dark size=sm").classes("pbs-mono text-xs")
+
+                    ui.label(
+                        "Drag inside the box to move, drag corners to resize, or drag on empty "
+                        "video to draw a new keyframe box. Use Include/Exclude points only for "
+                        "advanced SAM 2 prompting."
+                    ).classes("text-[11px] text-zinc-500")
 
                 # Right: Tracks & Correction Queue Sidebar
                 with ui.column().classes("pbs-card w-full lg:w-[380px] p-4 gap-3"):
@@ -421,10 +442,37 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
 
                     tracks_sidebar()
 
+        def _on_qc_box_updated(e: Any) -> None:
+            tid = state["active_track_id"]
+            if tid is None or not isinstance(e.args, dict):
+                return
+            args = e.args
+            try:
+                with Session(engine) as db:  # type: ignore[arg-type]
+                    upsert_track_keyframe(
+                        db,
+                        track_id=int(tid),
+                        frame_idx=int(args["frame_idx"]),
+                        x_norm=float(args["x_norm"]),
+                        y_norm=float(args["y_norm"]),
+                        w_norm=float(args["w_norm"]),
+                        h_norm=float(args["h_norm"]),
+                        visible=bool(args.get("visible", True)),
+                    )
+                tracks_sidebar.refresh()
+                _sync_js()
+                ui.notify(
+                    f"Keyframe saved @ frame {int(args['frame_idx'])}.",
+                    type="positive",
+                )
+            except Exception as exc:
+                ui.notify(f"Failed to save keyframe: {exc}", type="negative")
+
         def _on_qc_point(e: Any) -> None:
             if isinstance(e.args, dict):
                 state["pending_points"].append(e.args)
                 tracks_sidebar.refresh()
 
+        ui.on("pbs-qc-box-updated", _on_qc_box_updated)
         ui.on("pbs-qc-point", _on_qc_point)
         ui.timer(0.15, _sync_js, once=True)

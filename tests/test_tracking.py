@@ -217,3 +217,84 @@ def test_bidirectional_tracking_and_api_lifecycle(
         ).status_code
         == 404
     )
+
+
+def test_upsert_and_delete_track_keyframe_api(
+    api_client: TestClient,
+    synthetic_mp4: Path,
+) -> None:
+    """PUT and DELETE /api/tracks/{track_id}/keyframes/{frame_idx} enforce validation."""
+    with synthetic_mp4.open("rb") as f:
+        vid_resp = api_client.post(
+            "/api/videos/upload",
+            files={"file": ("kf_edit_clip.mp4", f, "video/mp4")},
+            data={"normalize_cfr": "false"},
+        )
+    assert vid_resp.status_code == 201
+    video_id = vid_resp.json()["id"]
+
+    api_client.app.state.grounding_provider = HeuristicGroundingProvider()  # type: ignore[union-attr]
+    api_client.app.state.tracking_provider = InterpolatedTrackingProvider()  # type: ignore[union-attr]
+
+    gen_resp = api_client.post(
+        f"/api/videos/{video_id}/tracks/generate",
+        json={"label": "swimmer", "full_video": True},
+    )
+    assert gen_resp.status_code == 201
+    track_id = gen_resp.json()["track"]["id"]
+
+    # Insert new keyframe at frame 5
+    put_resp = api_client.put(
+        f"/api/tracks/{track_id}/keyframes/5",
+        json={"x_norm": 0.25, "y_norm": 0.30, "w_norm": 0.15, "h_norm": 0.20, "visible": True},
+    )
+    assert put_resp.status_code == 200
+    kf = put_resp.json()
+    assert kf["track_id"] == track_id
+    assert kf["frame_idx"] == 5
+    assert kf["x_norm"] == 0.25
+    assert kf["y_norm"] == 0.30
+    assert kf["w_norm"] == 0.15
+    assert kf["h_norm"] == 0.20
+    assert kf["visible"] is True
+
+    # Update same keyframe to visible=False with new box
+    upd_resp = api_client.put(
+        f"/api/tracks/{track_id}/keyframes/5",
+        json={"x_norm": 0.50, "y_norm": 0.40, "w_norm": 0.20, "h_norm": 0.25, "visible": False},
+    )
+    assert upd_resp.status_code == 200
+    kf2 = upd_resp.json()
+    assert kf2["id"] == kf["id"]
+    assert kf2["x_norm"] == 0.50
+    assert kf2["visible"] is False
+
+    # Out-of-range coords rejected with 422
+    assert (
+        api_client.put(
+            f"/api/tracks/{track_id}/keyframes/5",
+            json={"x_norm": 1.5, "y_norm": 0.2, "w_norm": 0.1, "h_norm": 0.1, "visible": True},
+        ).status_code
+        == 422
+    )
+    assert (
+        api_client.put(
+            f"/api/tracks/{track_id}/keyframes/5",
+            json={"x_norm": 0.2, "y_norm": 0.2, "w_norm": 0.0, "h_norm": 0.1, "visible": True},
+        ).status_code
+        == 422
+    )
+
+    # Missing track -> 404
+    assert (
+        api_client.put(
+            "/api/tracks/99999/keyframes/5",
+            json={"x_norm": 0.2, "y_norm": 0.2, "w_norm": 0.1, "h_norm": 0.1, "visible": True},
+        ).status_code
+        == 404
+    )
+    assert api_client.delete("/api/tracks/99999/keyframes/5").status_code == 404
+
+    # Delete keyframe at frame 5 -> 204, second delete -> 404
+    assert api_client.delete(f"/api/tracks/{track_id}/keyframes/5").status_code == 204
+    assert api_client.delete(f"/api/tracks/{track_id}/keyframes/5").status_code == 404

@@ -19,6 +19,10 @@ def tmp_settings(tmp_path: Path) -> AppSettings:
     settings = AppSettings(
         data_dir=tmp_path / "data",
         db_path=tmp_path / "data" / "pbs_test.db",
+        asr_provider="mock",
+        consensus_provider="heuristic",
+        grounding_provider="heuristic",
+        tracking_provider="interpolated",
     )
     settings.ensure_dirs()
     return settings

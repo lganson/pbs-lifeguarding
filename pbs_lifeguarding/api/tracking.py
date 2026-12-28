@@ -15,14 +15,17 @@ from pbs_lifeguarding.providers.tracking import (
 )
 from pbs_lifeguarding.services.tracking import (
     EventTrackMismatchError,
+    TrackKeyframeNotFoundError,
     TrackLockedError,
     TrackNotFoundError,
     VideoTrackMissingError,
     create_track_for_event,
     delete_track,
+    delete_track_keyframe,
     get_track_with_keyframes,
     list_video_tracks,
     repropagate_track_with_corrections,
+    upsert_track_keyframe,
 )
 
 router = APIRouter(tags=["tracking"])
@@ -59,6 +62,14 @@ class CorrectTrackRequest(BaseModel):
 class TrackDetailResponse(BaseModel):
     track: Track
     keyframes: list[TrackKeyframe]
+
+
+class TrackKeyframeUpsertRequest(BaseModel):
+    x_norm: float = Field(ge=0.0, le=1.0)
+    y_norm: float = Field(ge=0.0, le=1.0)
+    w_norm: float = Field(gt=0.0, le=1.0)
+    h_norm: float = Field(gt=0.0, le=1.0)
+    visible: bool = True
 
 
 def _get_settings(request: Request) -> AppSettings:
@@ -178,4 +189,41 @@ def remove_track(track_id: int, request: Request) -> Response:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except TrackLockedError as exc:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.put("/api/tracks/{track_id}/keyframes/{frame_idx}", response_model=TrackKeyframe)
+def put_track_keyframe(
+    track_id: int,
+    frame_idx: int,
+    payload: TrackKeyframeUpsertRequest,
+    request: Request,
+) -> TrackKeyframe:
+    """Insert or update a bounding-box keyframe at frame_idx."""
+    with Session(_get_engine(request)) as db:
+        try:
+            return upsert_track_keyframe(
+                db,
+                track_id=track_id,
+                frame_idx=frame_idx,
+                x_norm=payload.x_norm,
+                y_norm=payload.y_norm,
+                w_norm=payload.w_norm,
+                h_norm=payload.h_norm,
+                visible=payload.visible,
+            )
+        except (TrackNotFoundError, VideoTrackMissingError) as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.delete(
+    "/api/tracks/{track_id}/keyframes/{frame_idx}", status_code=status.HTTP_204_NO_CONTENT
+)
+def remove_track_keyframe(track_id: int, frame_idx: int, request: Request) -> Response:
+    """Delete a TrackKeyframe at frame_idx."""
+    with Session(_get_engine(request)) as db:
+        try:
+            delete_track_keyframe(db, track_id=track_id, frame_idx=frame_idx)
+        except (TrackNotFoundError, TrackKeyframeNotFoundError) as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     return Response(status_code=status.HTTP_204_NO_CONTENT)
