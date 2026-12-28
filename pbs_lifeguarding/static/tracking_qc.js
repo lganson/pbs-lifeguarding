@@ -334,6 +334,38 @@
       emitBoxUpdate(frameIdx, clampBox(d.curBox.x_norm, d.curBox.y_norm, d.curBox.w_norm, d.curBox.h_norm), true);
       drawOverlay();
     });
+
+    window.addEventListener("keydown", (ev) => {
+      const tag = (ev.target && ev.target.tagName) || "";
+      if (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        (ev.target && ev.target.isContentEditable)
+      ) {
+        return;
+      }
+      if (ev.code === "Space") {
+        ev.preventDefault();
+        if (video.paused) {
+          video.play().catch(() => {});
+        } else {
+          video.pause();
+        }
+      } else if (ev.code === "ArrowLeft") {
+        ev.preventDefault();
+        window.pbsTrackingQc.stepFrame(ev.shiftKey ? -10 : -1);
+      } else if (ev.code === "ArrowRight") {
+        ev.preventDefault();
+        window.pbsTrackingQc.stepFrame(ev.shiftKey ? 10 : 1);
+      } else if ((ev.key === "Delete" || ev.key === "Backspace") && qc.activeTrackId) {
+        ev.preventDefault();
+        const frameIdx = Math.max(0, Math.round((video.currentTime || 0) * qc.fps));
+        if (typeof window.emitEvent === "function") {
+          window.emitEvent("pbs-qc-delete-keyframe", { frame_idx: frameIdx });
+        }
+      }
+    });
   }
 
   window.pbsTrackingQc = {
@@ -392,6 +424,13 @@
       const step = deltaFrames / Math.max(1.0, qc.fps);
       video.pause();
       video.currentTime = Math.max(0, (video.currentTime || 0) + step);
+      drawOverlay();
+    },
+    seekTo(timeS) {
+      const { video } = getEls();
+      if (!video) return;
+      video.pause();
+      video.currentTime = Math.max(0, Number(timeS) || 0);
       drawOverlay();
     },
   };

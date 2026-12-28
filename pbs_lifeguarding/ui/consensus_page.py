@@ -514,7 +514,8 @@ def register_consensus_page(settings: AppSettings, engine: object) -> None:
                                                 f"{mean_pos['count']} click(s)"
                                             ).classes("pbs-mono text-[11px] text-zinc-700")
                                             ui.link(
-                                                "Track ->", f"/tracking?video_id={vid}"
+                                                "Track ->",
+                                                f"/tracking?video_id={vid}&event_id={eid}",
                                             ).classes(
                                                 "pbs-mono text-[11px] text-zinc-700 underline"
                                             )
@@ -524,7 +525,8 @@ def register_consensus_page(settings: AppSettings, engine: object) -> None:
                                                 "pbs-mono text-[11px] text-zinc-400"
                                             )
                                             ui.link(
-                                                "Track ->", f"/tracking?video_id={vid}"
+                                                "Track ->",
+                                                f"/tracking?video_id={vid}&event_id={eid}",
                                             ).classes(
                                                 "pbs-mono text-[11px] text-zinc-700 underline"
                                             )
