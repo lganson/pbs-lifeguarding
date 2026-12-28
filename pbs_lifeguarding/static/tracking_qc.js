@@ -60,8 +60,13 @@
 
   function interpolateBox(keyframes, timeS) {
     if (!keyframes || keyframes.length === 0) return null;
-    if (timeS <= keyframes[0].video_time_s) return keyframes[0];
+    const EPS = 0.05;
+    const first = keyframes[0];
     const last = keyframes[keyframes.length - 1];
+    if (timeS < first.video_time_s - EPS || timeS > last.video_time_s + EPS) {
+      return null;
+    }
+    if (timeS <= first.video_time_s) return first;
     if (timeS >= last.video_time_s) return last;
     for (let i = 0; i < keyframes.length - 1; i++) {
       const a = keyframes[i];
