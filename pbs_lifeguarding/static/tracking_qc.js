@@ -3,8 +3,10 @@
     fps: 30.0,
     tracks: [],
     activeTrackId: null,
-    correctionMode: 1, // 1 = positive, 0 = negative
+    toolMode: "box", // "box" | "include" | "exclude"
+    correctionMode: 1, // 1 = include (positive), 0 = exclude (negative)
     pendingPoints: [],
+    drag: null, // { kind: "draw"|"move"|"resize", handle, startX, startY, origBox, curBox }
   };
 
   function getEls() {
@@ -12,6 +14,24 @@
       video: document.getElementById("pbs-qc-video"),
       canvas: document.getElementById("pbs-qc-canvas"),
       status: document.getElementById("pbs-qc-status"),
+    };
+  }
+
+  function setStatus(msg) {
+    const { status } = getEls();
+    if (status) status.textContent = msg;
+  }
+
+  function clampBox(x, y, w, h) {
+    const wc = Math.max(0.01, Math.min(1.0, w));
+    const hc = Math.max(0.01, Math.min(1.0, h));
+    const xc = Math.max(0.0, Math.min(1.0 - wc, x));
+    const yc = Math.max(0.0, Math.min(1.0 - hc, y));
+    return {
+      x_norm: Number(xc.toFixed(4)),
+      y_norm: Number(yc.toFixed(4)),
+      w_norm: Number(wc.toFixed(4)),
+      h_norm: Number(hc.toFixed(4)),
     };
   }
 
@@ -61,6 +81,30 @@
     return last;
   }
 
+  function getActiveTrack() {
+    if (!qc.activeTrackId) return null;
+    return qc.tracks.find((t) => t.id === qc.activeTrackId) || null;
+  }
+
+  function getCorners(x, y, w, h) {
+    return {
+      nw: { x, y },
+      ne: { x: x + w, y },
+      sw: { x, y: y + h },
+      se: { x: x + w, y: y + h },
+    };
+  }
+
+  function hitTestCorner(px, py, x, y, w, h) {
+    const corners = getCorners(x, y, w, h);
+    for (const [name, c] of Object.entries(corners)) {
+      if (Math.hypot(px - c.x, py - c.y) <= 10) {
+        return name;
+      }
+    }
+    return null;
+  }
+
   function drawOverlay() {
     const { video, canvas } = getEls();
     if (!video || !canvas) return;
@@ -76,9 +120,13 @@
     const now = video.currentTime || 0;
 
     for (const trk of qc.tracks) {
-      const box = interpolateBox(trk.keyframes, now);
-      if (!box || !box.visible) continue;
       const isSelected = trk.id === qc.activeTrackId;
+      let box =
+        isSelected && qc.drag && qc.drag.curBox
+          ? qc.drag.curBox
+          : interpolateBox(trk.keyframes, now);
+      if (!box || box.visible === false) continue;
+
       const x = relLeft + box.x_norm * vRect.width;
       const y = relTop + box.y_norm * vRect.height;
       const w = box.w_norm * vRect.width;
@@ -95,6 +143,17 @@
       ctx.fillRect(x, Math.max(0, y - 16), tw, 16);
       ctx.fillStyle = "#09090b";
       ctx.fillText(labelText, x + 4, Math.max(12, y - 4));
+
+      if (isSelected && qc.toolMode === "box") {
+        const corners = getCorners(x, y, w, h);
+        for (const c of Object.values(corners)) {
+          ctx.fillStyle = "#ffffff";
+          ctx.strokeStyle = "#d97706";
+          ctx.lineWidth = 2;
+          ctx.fillRect(c.x - 5, c.y - 5, 10, 10);
+          ctx.strokeRect(c.x - 5, c.y - 5, 10, 10);
+        }
+      }
     }
 
     const curFrame = Math.round(now * qc.fps);
@@ -112,6 +171,31 @@
     }
   }
 
+  function clientToNorm(ev, video) {
+    const vRect = getRenderedRect(video);
+    const nx = Math.min(1, Math.max(0, (ev.clientX - vRect.left) / Math.max(1, vRect.width)));
+    const ny = Math.min(1, Math.max(0, (ev.clientY - vRect.top) / Math.max(1, vRect.height)));
+    return { nx, ny, vRect };
+  }
+
+  function emitBoxUpdate(frameIdx, box, visible) {
+    const payload = {
+      frame_idx: frameIdx,
+      x_norm: box.x_norm,
+      y_norm: box.y_norm,
+      w_norm: box.w_norm,
+      h_norm: box.h_norm,
+      visible: !!visible,
+    };
+    if (typeof window.emitEvent === "function") {
+      window.emitEvent("pbs-qc-box-updated", payload);
+    }
+    const visText = payload.visible ? "VISIBLE" : "HIDDEN";
+    setStatus(
+      `Saved box @ f${frameIdx} (${payload.x_norm}, ${payload.y_norm}, ${payload.w_norm}x${payload.h_norm}) [${visText}]`
+    );
+  }
+
   function wireQcListeners() {
     const { video, canvas } = getEls();
     if (!video || !canvas || video.dataset.pbsQcWired === "1") return;
@@ -122,13 +206,14 @@
     video.addEventListener("loadedmetadata", drawOverlay);
     window.addEventListener("resize", drawOverlay);
 
-    canvas.addEventListener("click", (ev) => {
-      if (!qc.activeTrackId) {
-        const { status } = getEls();
-        if (status) status.textContent = "Select or generate a track first.";
+    canvas.addEventListener("mousedown", (ev) => {
+      if (ev.button !== 0) return;
+      const trk = getActiveTrack();
+      if (!trk) {
+        setStatus("Select or generate a track first.");
         return;
       }
-      const vRect = getRenderedRect(video);
+      const { nx, ny, vRect } = clientToNorm(ev, video);
       if (
         ev.clientX < vRect.left ||
         ev.clientX > vRect.left + vRect.width ||
@@ -137,25 +222,117 @@
       ) {
         return;
       }
-      const xNorm = Math.min(1, Math.max(0, (ev.clientX - vRect.left) / vRect.width));
-      const yNorm = Math.min(1, Math.max(0, (ev.clientY - vRect.top) / vRect.height));
-      const frameIdx = Math.max(0, Math.round((video.currentTime || 0) * qc.fps));
-      const point = {
-        frame_idx: frameIdx,
-        x_norm: Number(xNorm.toFixed(4)),
-        y_norm: Number(yNorm.toFixed(4)),
-        label: qc.correctionMode,
+
+      if (qc.toolMode !== "box") {
+        const frameIdx = Math.max(0, Math.round((video.currentTime || 0) * qc.fps));
+        const point = {
+          frame_idx: frameIdx,
+          x_norm: Number(nx.toFixed(4)),
+          y_norm: Number(ny.toFixed(4)),
+          label: qc.toolMode === "include" ? 1 : 0,
+        };
+        qc.pendingPoints.push(point);
+        drawOverlay();
+        if (typeof window.emitEvent === "function") {
+          window.emitEvent("pbs-qc-point", point);
+        }
+        const kind = point.label === 1 ? "+ Include" : "- Exclude";
+        setStatus(`Queued ${kind} point @ f${frameIdx} (${point.x_norm}, ${point.y_norm})`);
+        return;
+      }
+
+      ev.preventDefault();
+      video.pause();
+      const cRect = canvas.getBoundingClientRect();
+      const px = ev.clientX - cRect.left;
+      const py = ev.clientY - cRect.top;
+      const relLeft = vRect.left - cRect.left;
+      const relTop = vRect.top - cRect.top;
+      const existing = interpolateBox(trk.keyframes, video.currentTime || 0);
+
+      if (existing && existing.visible !== false) {
+        const bx = relLeft + existing.x_norm * vRect.width;
+        const by = relTop + existing.y_norm * vRect.height;
+        const bw = existing.w_norm * vRect.width;
+        const bh = existing.h_norm * vRect.height;
+        const corner = hitTestCorner(px, py, bx, by, bw, bh);
+        if (corner) {
+          qc.drag = {
+            kind: "resize",
+            handle: corner,
+            startX: nx,
+            startY: ny,
+            origBox: { ...existing },
+            curBox: { ...existing, visible: true },
+          };
+          return;
+        }
+        if (px >= bx && px <= bx + bw && py >= by && py <= by + bh) {
+          qc.drag = {
+            kind: "move",
+            handle: null,
+            startX: nx,
+            startY: ny,
+            origBox: { ...existing },
+            curBox: { ...existing, visible: true },
+          };
+          return;
+        }
+      }
+
+      qc.drag = {
+        kind: "draw",
+        handle: null,
+        startX: nx,
+        startY: ny,
+        origBox: null,
+        curBox: { x_norm: nx, y_norm: ny, w_norm: 0.01, h_norm: 0.01, visible: true },
       };
-      qc.pendingPoints.push(point);
+    });
+
+    window.addEventListener("mousemove", (ev) => {
+      if (!qc.drag) return;
+      const { nx, ny } = clientToNorm(ev, video);
+      const d = qc.drag;
+      if (d.kind === "draw") {
+        const x = Math.min(d.startX, nx);
+        const y = Math.min(d.startY, ny);
+        const w = Math.abs(nx - d.startX);
+        const h = Math.abs(ny - d.startY);
+        d.curBox = { ...clampBox(x, y, w, h), visible: true };
+      } else if (d.kind === "move" && d.origBox) {
+        const dx = nx - d.startX;
+        const dy = ny - d.startY;
+        d.curBox = {
+          ...clampBox(d.origBox.x_norm + dx, d.origBox.y_norm + dy, d.origBox.w_norm, d.origBox.h_norm),
+          visible: true,
+        };
+      } else if (d.kind === "resize" && d.origBox) {
+        let x1 = d.origBox.x_norm;
+        let y1 = d.origBox.y_norm;
+        let x2 = d.origBox.x_norm + d.origBox.w_norm;
+        let y2 = d.origBox.y_norm + d.origBox.h_norm;
+        if (d.handle.includes("w")) x1 = Math.min(x2 - 0.01, nx);
+        if (d.handle.includes("e")) x2 = Math.max(x1 + 0.01, nx);
+        if (d.handle.includes("n")) y1 = Math.min(y2 - 0.01, ny);
+        if (d.handle.includes("s")) y2 = Math.max(y1 + 0.01, ny);
+        d.curBox = { ...clampBox(x1, y1, x2 - x1, y2 - y1), visible: true };
+      }
       drawOverlay();
-      if (typeof window.emitEvent === "function") {
-        window.emitEvent("pbs-qc-point", point);
+    });
+
+    window.addEventListener("mouseup", () => {
+      if (!qc.drag) return;
+      const d = qc.drag;
+      qc.drag = null;
+      if (!d.curBox) return;
+      if (d.kind === "draw" && d.curBox.w_norm < 0.015 && d.curBox.h_norm < 0.015) {
+        drawOverlay();
+        return;
       }
-      const { status } = getEls();
-      if (status) {
-        const kind = point.label === 1 ? "+" : "-";
-        status.textContent = `Queued ${kind} correction @ f${frameIdx} (${point.x_norm}, ${point.y_norm})`;
-      }
+      const frameIdx = Math.max(0, Math.round((video.currentTime || 0) * qc.fps));
+      emitBoxUpdate(frameIdx, clampBox(d.curBox.x_norm, d.curBox.y_norm, d.curBox.w_norm, d.curBox.h_norm), true);
+      drawOverlay();
     });
   }
 
@@ -165,11 +342,42 @@
       qc.tracks = opts.tracks || [];
       qc.activeTrackId = opts.activeTrackId || null;
       qc.pendingPoints = opts.pendingPoints || [];
+      if (opts.toolMode) qc.toolMode = opts.toolMode;
       wireQcListeners();
+      drawOverlay();
+    },
+    setToolMode(mode) {
+      qc.toolMode = mode || "box";
+      qc.correctionMode = mode === "exclude" ? 0 : 1;
       drawOverlay();
     },
     setCorrectionMode(mode) {
       qc.correctionMode = mode ? 1 : 0;
+      qc.toolMode = mode ? "include" : "exclude";
+      drawOverlay();
+    },
+    toggleVisibility() {
+      const { video } = getEls();
+      const trk = getActiveTrack();
+      if (!video || !trk) {
+        setStatus("Select or generate a track first.");
+        return;
+      }
+      const now = video.currentTime || 0;
+      const frameIdx = Math.max(0, Math.round(now * qc.fps));
+      const cur = interpolateBox(trk.keyframes, now) || {
+        x_norm: 0.4,
+        y_norm: 0.4,
+        w_norm: 0.2,
+        h_norm: 0.2,
+        visible: true,
+      };
+      const nextVis = cur.visible === false;
+      emitBoxUpdate(
+        frameIdx,
+        clampBox(cur.x_norm, cur.y_norm, cur.w_norm, cur.h_norm),
+        nextVis
+      );
     },
     setVideoSource(videoId) {
       const { video } = getEls();
