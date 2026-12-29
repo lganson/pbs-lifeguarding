@@ -770,3 +770,248 @@ def test_batch_auto_track_tracks_only_untracked_events(
     assert resp2.status_code == 201
     assert resp2.json()["created_count"] == 0
     assert resp2.json()["tracks"] == []
+
+
+def test_create_track_passes_expert_clicks_as_point_prompts(
+    api_client: TestClient,
+    synthetic_mp4: Path,
+) -> None:
+    """create_track_for_event forwards nearby expert ClickMarkers as positive TrackSeedPoints."""
+    from pbs_lifeguarding.models import ClickMarker, ExpertSession
+    from pbs_lifeguarding.providers.grounding import HeuristicGroundingProvider
+    from pbs_lifeguarding.providers.tracking import TrackedFrameBox, TrackSeedPoint
+    from pbs_lifeguarding.services.tracking import create_track_for_event
+
+    with synthetic_mp4.open("rb") as fh:
+        vid_id = api_client.post(
+            "/api/videos/upload", files={"file": ("clicks.mp4", fh, "video/mp4")}
+        ).json()["id"]
+
+    engine = api_client.app.state.engine  # type: ignore[attr-defined]
+    with Session(engine) as db:
+        sess = ExpertSession(video_id=vid_id, expert_name="expert_a")
+        db.add(sess)
+        db.commit()
+        db.refresh(sess)
+        assert sess.id is not None
+        db.add(
+            ClickMarker(
+                session_id=sess.id,
+                x_norm=0.25,
+                y_norm=0.35,
+                video_time_s=0.2,
+                recording_ms=200,
+                note="swimmer",
+            )
+        )
+        ev = CanonicalEvent(
+            video_id=vid_id,
+            canonical_label="Swimmer event",
+            start_time_s=0.1,
+            end_time_s=0.4,
+            expert_count=1,
+            total_experts=1,
+            agreement_score=1.0,
+        )
+        db.add(ev)
+        db.commit()
+        db.refresh(ev)
+        ev_id = ev.id
+
+    captured: list[TrackSeedPoint] = []
+
+    class _SpyTracker:
+        model_name = "spy_v1"
+
+        def track_bidirectional(
+            self,
+            video_path: Path,
+            *,
+            fps: float,
+            start_frame: int,
+            end_frame: int,
+            anchor_frame: int,
+            anchor_box: tuple[float, float, float, float],
+            correction_points: object = (),
+            pinned_keyframes: object = (),
+            sample_fps: float = 10.0,
+        ) -> list[TrackedFrameBox]:
+            _ = (video_path, fps, end_frame, anchor_box, pinned_keyframes, sample_fps)
+            captured.extend(correction_points)  # type: ignore[arg-type]
+            return [
+                TrackedFrameBox(
+                    frame_idx=start_frame,
+                    video_time_s=0.0,
+                    x_norm=0.2,
+                    y_norm=0.3,
+                    w_norm=0.1,
+                    h_norm=0.1,
+                    visible=True,
+                ),
+                TrackedFrameBox(
+                    frame_idx=anchor_frame,
+                    video_time_s=0.2,
+                    x_norm=0.2,
+                    y_norm=0.3,
+                    w_norm=0.1,
+                    h_norm=0.1,
+                    visible=True,
+                ),
+            ]
+
+    with Session(engine) as db:
+        track, _ = create_track_for_event(
+            db,
+            video_id=vid_id,
+            grounding_provider=HeuristicGroundingProvider(),
+            tracking_provider=_SpyTracker(),
+            event_id=ev_id,
+            full_video=False,
+        )
+    assert track.seed_source == "expert_clicks"
+    assert len(captured) == 1
+    assert captured[0].label == 1
+    assert abs(captured[0].x_norm - 0.25) < 1e-4
+    assert abs(captured[0].y_norm - 0.35) < 1e-4
+
+
+def test_sam2_provider_tracks_with_mocked_predictor(
+    synthetic_mp4: Path,
+    tmp_path: Path,
+    monkeypatch: object,
+) -> None:
+    """Sam2TrackingProvider calls add_new_points_or_box with box + points and returns boxes."""
+    import sys
+    import types
+
+    from pbs_lifeguarding.providers.tracking import (
+        Sam2TrackingProvider,
+        TrackSeedPoint,
+        clear_sam2_cache,
+    )
+
+    ckpt = tmp_path / "sam2.1_hiera_tiny.pt"
+    ckpt.write_bytes(b"stub")
+
+    calls: dict[str, object] = {}
+
+    class _FakeMask:
+        def __init__(self, coords: list[tuple[int, int]]) -> None:
+            self._coords = coords
+
+        def squeeze(self) -> _FakeMask:
+            return self
+
+        def cpu(self) -> _FakeMask:
+            return self
+
+        def numpy(self) -> list[list[bool]]:
+            grid = [[False for _ in range(100)] for _ in range(100)]
+            for y, x in self._coords:
+                grid[y][x] = True
+            return grid
+
+        def __gt__(self, _val: float) -> _FakeMask:
+            return self
+
+    class _FakePredictor:
+        def init_state(self, video_path: str) -> dict[str, str]:
+            calls["video_path"] = video_path
+            return {"state": "ok"}
+
+        def add_new_points_or_box(
+            self,
+            inference_state: object,
+            frame_idx: int,
+            obj_id: int,
+            points: object = None,
+            labels: object = None,
+            box: object = None,
+        ) -> tuple[int, list[int], list[_FakeMask]]:
+            _ = (inference_state, obj_id)
+            calls["frame_idx"] = frame_idx
+            calls["points"] = points
+            calls["labels"] = labels
+            calls["box"] = box
+            return frame_idx, [1], [_FakeMask([(20, 10), (59, 49)])]
+
+        def propagate_in_video(
+            self,
+            inference_state: object,
+            start_frame_idx: int | None = None,
+            reverse: bool = False,
+        ) -> list[tuple[int, list[int], list[_FakeMask]]]:
+            _ = (inference_state, start_frame_idx)
+            if reverse:
+                return [(0, [1], [_FakeMask([(20, 10), (59, 49)])])]
+            return [
+                (1, [1], [_FakeMask([(20, 10), (59, 49)])]),
+                (2, [1], [_FakeMask([])]),
+            ]
+
+    class _FakeNoGrad:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    class _FakeImg:
+        size = (100, 100)
+
+        def save(self, path: str | Path, format: str = "JPEG") -> None:
+            _ = format
+            Path(path).write_bytes(b"\xff\xd8\xff\xd9")
+
+    class _FakeFrame:
+        def to_image(self) -> _FakeImg:
+            return _FakeImg()
+
+    class _FakeContainer:
+        def __enter__(self) -> _FakeContainer:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def decode(self, video: int = 0) -> list[_FakeFrame]:
+            _ = video
+            return [_FakeFrame(), _FakeFrame(), _FakeFrame()]
+
+    fake_build_mod = types.ModuleType("sam2.build_sam")
+    fake_build_mod.build_sam2_video_predictor = lambda *_a, **_kw: _FakePredictor()  # type: ignore[attr-defined]
+    fake_sam2_mod = types.ModuleType("sam2")
+    fake_sam2_mod.build_sam = fake_build_mod  # type: ignore[attr-defined]
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)  # type: ignore[attr-defined]
+    fake_torch.inference_mode = _FakeNoGrad  # type: ignore[attr-defined]
+
+    mp = monkeypatch  # type: ignore[assignment]
+    mp.setitem(sys.modules, "sam2", fake_sam2_mod)
+    mp.setitem(sys.modules, "sam2.build_sam", fake_build_mod)
+    mp.setitem(sys.modules, "torch", fake_torch)
+    mp.setattr("av.open", lambda *_a, **_kw: _FakeContainer())
+
+    clear_sam2_cache()
+    provider = Sam2TrackingProvider(preset="light", checkpoint_path=str(ckpt))
+    out = provider.track_bidirectional(
+        synthetic_mp4,
+        fps=30.0,
+        start_frame=0,
+        end_frame=2,
+        anchor_frame=1,
+        anchor_box=(0.1, 0.2, 0.4, 0.4),
+        correction_points=[TrackSeedPoint(frame_idx=1, x_norm=0.3, y_norm=0.4, label=1)],
+        sample_fps=30.0,
+    )
+    assert calls["box"] is not None
+    assert calls["points"] is not None
+    assert calls["labels"] == [1]
+    by_f = {b.frame_idx: b for b in out}
+    assert by_f[0].visible is True
+    assert by_f[1].visible is True
+    assert by_f[2].visible is False
+    assert abs(by_f[1].x_norm - 0.1) < 0.02
+    assert abs(by_f[1].y_norm - 0.2) < 0.02
+    clear_sam2_cache()
