@@ -716,12 +716,24 @@ def test_batch_auto_track_tracks_only_untracked_events(
             total_experts=1,
             agreement_score=1.0,
         )
+        ev_locked = CanonicalEvent(
+            video_id=vid_id,
+            canonical_label="Locked untracked",
+            start_time_s=0.6,
+            end_time_s=0.8,
+            expert_count=1,
+            total_experts=1,
+            agreement_score=1.0,
+            is_locked=True,
+        )
         db.add(ev1)
         db.add(ev2)
+        db.add(ev_locked)
         db.commit()
         db.refresh(ev1)
         db.refresh(ev2)
-        ev1_id, ev2_id = ev1.id, ev2.id
+        db.refresh(ev_locked)
+        ev1_id, ev2_id, ev_locked_id = ev1.id, ev2.id, ev_locked.id
 
     # Manually track event #1 first
     gen1 = api_client.post(
@@ -748,8 +760,10 @@ def test_batch_auto_track_tracks_only_untracked_events(
     with Session(engine) as db:
         refreshed1 = db.get(CanonicalEvent, ev1_id)
         refreshed2 = db.get(CanonicalEvent, ev2_id)
+        refreshed_locked = db.get(CanonicalEvent, ev_locked_id)
         assert refreshed1 is not None and refreshed1.track_id == ev1_track_id
         assert refreshed2 is not None and refreshed2.track_id == ev2_track_id
+        assert refreshed_locked is not None and refreshed_locked.track_id is None
 
     # Second call should be a no-op
     resp2 = api_client.post(f"/api/videos/{vid_id}/tracks/auto-batch", json={})

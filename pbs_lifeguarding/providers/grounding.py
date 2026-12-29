@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from typing import Any, Protocol
 
 from pbs_lifeguarding.config import AppSettings
@@ -47,11 +48,13 @@ class HeuristicGroundingProvider:
 
 
 _FLORENCE2_CACHE: dict[tuple[str, str], tuple[Any, Any]] = {}
+_FLORENCE2_CACHE_LOCK = Lock()
 
 
 def clear_florence2_cache() -> None:
     """Clear cached Florence-2 processors and models from memory."""
-    _FLORENCE2_CACHE.clear()
+    with _FLORENCE2_CACHE_LOCK:
+        _FLORENCE2_CACHE.clear()
 
 
 class Florence2GroundingProvider:
@@ -87,15 +90,16 @@ class Florence2GroundingProvider:
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
         cache_key = (self.model_id, device)
-        cached = _FLORENCE2_CACHE.get(cache_key)
-        if cached is not None:
-            processor, model = cached
-        else:
-            processor_cls: Any = AutoProcessor
-            model_cls: Any = AutoModelForCausalLM
-            processor = processor_cls.from_pretrained(self.model_id, trust_remote_code=True)
-            model = model_cls.from_pretrained(self.model_id, trust_remote_code=True).to(device)
-            _FLORENCE2_CACHE[cache_key] = (processor, model)
+        with _FLORENCE2_CACHE_LOCK:
+            cached = _FLORENCE2_CACHE.get(cache_key)
+            if cached is not None:
+                processor, model = cached
+            else:
+                processor_cls: Any = AutoProcessor
+                model_cls: Any = AutoModelForCausalLM
+                processor = processor_cls.from_pretrained(self.model_id, trust_remote_code=True)
+                model = model_cls.from_pretrained(self.model_id, trust_remote_code=True).to(device)
+                _FLORENCE2_CACHE[cache_key] = (processor, model)
         task_prompt = "<CAPTION_TO_PHRASE_GROUNDING>"
         inputs = processor(
             text=f"{task_prompt}{text_prompt}",

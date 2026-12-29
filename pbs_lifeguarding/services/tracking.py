@@ -444,6 +444,7 @@ def batch_auto_track_video(
             .where(
                 CanonicalEvent.video_id == video_id,
                 CanonicalEvent.track_id == None,  # noqa: E711
+                CanonicalEvent.is_locked == False,  # noqa: E712
             )
             .order_by(CanonicalEvent.start_time_s)  # type: ignore[arg-type]
         ).all()
