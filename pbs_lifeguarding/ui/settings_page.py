@@ -168,7 +168,8 @@ def register_settings_page(settings: AppSettings, engine: object) -> None:
                             ).classes(f"pbs-mono text-[11px] px-2 py-0.5 border {ckpt_cls}")
 
                         async def _download_ckpt() -> None:
-                            preset = str(draft["hardware_preset"] or "balanced")
+                            preset_val = draft["hardware_preset"]
+                            preset = str(preset_val or "balanced")
                             dest = settings.data_dir / "models" / "sam2"
                             try:
                                 ui.notify(
@@ -176,6 +177,7 @@ def register_settings_page(settings: AppSettings, engine: object) -> None:
                                 )
                                 path = await run.io_bound(download_sam2_checkpoint, preset, dest)
                                 draft["sam2_checkpoint"] = str(path)
+                                settings.hardware_preset = preset_val
                                 settings.sam2_checkpoint = str(path)
                                 ckpt_input.value = str(path)
                                 save_settings_to_env(settings)

@@ -630,6 +630,7 @@ class Sam2TrackingProvider:
                         )
 
                 if local_anchor > 0:
+                    last_box = (ax, ay, aw, ah)
                     for out_idx, _obj_ids, mask_logits in predictor.propagate_in_video(
                         state, start_frame_idx=local_anchor, reverse=True
                     ):
