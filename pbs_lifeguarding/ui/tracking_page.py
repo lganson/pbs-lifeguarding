@@ -29,6 +29,8 @@ from pbs_lifeguarding.services.export import (
 from pbs_lifeguarding.services.tracking import (
     TrackKeyframeNotFoundError,
     TrackLockedError,
+    TrackQcSummary,
+    analyze_track_qc,
     batch_auto_track_video,
     create_track_for_event,
     delete_track,
@@ -73,6 +75,7 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
             "seed_box": None,
             "lead_in_s": 5.0,
             "lead_out_s": 5.0,
+            "suspect_cursor": -1,
         }
 
         with ui.column().classes("w-full max-w-7xl mx-auto px-6 py-6 gap-5"):
@@ -668,15 +671,18 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                                 ).all()
                             )
                             kf_counts: dict[int, int] = {}
+                            qc_by_track: dict[int, TrackQcSummary] = {}
                             for t in tracks:
                                 if t.id is not None:
-                                    kf_counts[t.id] = len(
+                                    t_kfs = list(
                                         db.exec(
-                                            select(TrackKeyframe).where(
-                                                TrackKeyframe.track_id == t.id
-                                            )
+                                            select(TrackKeyframe)
+                                            .where(TrackKeyframe.track_id == t.id)
+                                            .order_by(TrackKeyframe.frame_idx)  # type: ignore[arg-type]
                                         ).all()
                                     )
+                                    kf_counts[t.id] = len(t_kfs)
+                                    qc_by_track[t.id] = analyze_track_qc(t_kfs)
 
                         if not tracks:
                             ui.label("No tracks generated yet.").classes("text-xs text-zinc-500")
@@ -728,6 +734,25 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                                         f"{t.seed_source} | {t.tracker_model} | "
                                         f"{kf_counts.get(tid, 0)} keyframes"
                                     ).classes("pbs-mono text-xs text-zinc-500")
+                                    qc = qc_by_track.get(tid)
+                                    if qc is not None:
+                                        if qc.status == "lost_lock":
+                                            badge_text = f"LOST LOCK ({len(qc.suspect_frames)})"
+                                            badge_cls = "border-red-300 bg-red-50 text-red-800"
+                                        elif qc.status == "needs_review":
+                                            badge_text = f"REVIEW ({len(qc.suspect_frames)})"
+                                            badge_cls = (
+                                                "border-amber-300 bg-amber-50 text-amber-800"
+                                            )
+                                        else:
+                                            badge_text = "OK"
+                                            badge_cls = (
+                                                "border-emerald-300 bg-emerald-50 text-emerald-800"
+                                            )
+                                        ui.label(badge_text).classes(
+                                            f"pbs-mono text-[10px] px-1.5 py-0.5 w-fit "
+                                            f"border rounded-sm {badge_cls}"
+                                        )
 
                         ui.separator()
                         active_tid = state["active_track_id"]
@@ -741,9 +766,33 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                                         .order_by(TrackKeyframe.frame_idx)  # type: ignore[arg-type]
                                     ).all()
                                 )
-                        ui.label(f"ACTIVE KEYFRAMES ({len(active_kfs_list)})").classes(
-                            "pbs-mono text-xs text-zinc-500"
-                        )
+                        active_qc = analyze_track_qc(active_kfs_list) if active_kfs_list else None
+                        suspect_frames = active_qc.suspect_frames if active_qc is not None else []
+                        kf_by_frame = {k.frame_idx: k.video_time_s for k in active_kfs_list}
+
+                        def _next_suspect() -> None:
+                            if not suspect_frames:
+                                return
+                            nxt = (int(state["suspect_cursor"]) + 1) % len(suspect_frames)
+                            state["suspect_cursor"] = nxt
+                            target_f = suspect_frames[nxt]
+                            target_t = kf_by_frame.get(target_f, 0.0)
+                            ui.run_javascript(
+                                f"window.pbsTrackingQc && window.pbsTrackingQc.seekTo({target_t});"
+                            )
+                            ui.notify(
+                                f"Suspect frame f{target_f} ({target_t:.2f}s) "
+                                f"[{nxt + 1}/{len(suspect_frames)}]",
+                                type="info",
+                            )
+
+                        with ui.row().classes("w-full items-center justify-between gap-2"):
+                            ui.label(f"ACTIVE KEYFRAMES ({len(active_kfs_list)})").classes(
+                                "pbs-mono text-xs text-zinc-500"
+                            )
+                            ui.button("Next Suspect Frame", on_click=_next_suspect).props(
+                                "outline color=dark size=sm"
+                            ).classes("pbs-mono text-[10px]").set_enabled(bool(suspect_frames))
                         if active_kfs_list:
                             with ui.column().classes(
                                 "w-full max-h-[160px] overflow-y-auto gap-1 pr-1"

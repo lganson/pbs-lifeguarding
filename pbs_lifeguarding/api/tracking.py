@@ -20,7 +20,9 @@ from pbs_lifeguarding.services.tracking import (
     TrackKeyframeNotFoundError,
     TrackLockedError,
     TrackNotFoundError,
+    TrackQcSummary,
     VideoTrackMissingError,
+    analyze_track_qc,
     batch_auto_track_video,
     create_track_for_event,
     delete_track,
@@ -201,6 +203,17 @@ def get_track(track_id: int, request: Request) -> TrackDetailResponse:
         try:
             track, keyframes = get_track_with_keyframes(db, track_id)
             return TrackDetailResponse(track=track, keyframes=keyframes)
+        except TrackNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.get("/api/tracks/{track_id}/qc", response_model=TrackQcSummary)
+def get_track_qc(track_id: int, request: Request) -> TrackQcSummary:
+    """Return exception-only QC status and suspect frames for a track."""
+    with Session(_get_engine(request)) as db:
+        try:
+            _, keyframes = get_track_with_keyframes(db, track_id)
+            return analyze_track_qc(keyframes)
         except TrackNotFoundError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 

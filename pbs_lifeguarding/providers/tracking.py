@@ -374,6 +374,7 @@ class OpenCvCsrtTrackingProvider:
             bx, by, bw, bh, vis = anchors[a_frame]
             if not vis:
                 continue
+            last_norm = (bx, by, bw, bh)
             stop_frame = (
                 sorted_anchor_frames[i + 1] if i + 1 < len(sorted_anchor_frames) else end_frame + 1
             )
@@ -384,9 +385,20 @@ class OpenCvCsrtTrackingProvider:
                     continue
                 ok, rect = tracker.update(frames_bgr[f_idx])
                 if not ok:
+                    if f_idx not in results_map:
+                        results_map[f_idx] = TrackedFrameBox(
+                            frame_idx=f_idx,
+                            video_time_s=round(f_idx / safe_fps, 4),
+                            x_norm=last_norm[0],
+                            y_norm=last_norm[1],
+                            w_norm=last_norm[2],
+                            h_norm=last_norm[3],
+                            visible=False,
+                        )
                     break
+                nx, ny, nw, nh = _px_to_norm(rect)
+                last_norm = (nx, ny, nw, nh)
                 if f_idx not in results_map:
-                    nx, ny, nw, nh = _px_to_norm(rect)
                     results_map[f_idx] = TrackedFrameBox(
                         frame_idx=f_idx,
                         video_time_s=round(f_idx / safe_fps, 4),
@@ -401,6 +413,7 @@ class OpenCvCsrtTrackingProvider:
         first_visible = next((f for f in sorted_anchor_frames if anchors[f][4]), None)
         if first_visible is not None and first_visible > start_frame:
             bx, by, bw, bh, _ = anchors[first_visible]
+            last_norm = (bx, by, bw, bh)
             tracker = create_tracker()
             tracker.init(frames_bgr[first_visible], _norm_to_px((bx, by, bw, bh)))
             for f_idx in reversed(frame_indices):
@@ -408,9 +421,20 @@ class OpenCvCsrtTrackingProvider:
                     continue
                 ok, rect = tracker.update(frames_bgr[f_idx])
                 if not ok:
+                    if f_idx not in results_map:
+                        results_map[f_idx] = TrackedFrameBox(
+                            frame_idx=f_idx,
+                            video_time_s=round(f_idx / safe_fps, 4),
+                            x_norm=last_norm[0],
+                            y_norm=last_norm[1],
+                            w_norm=last_norm[2],
+                            h_norm=last_norm[3],
+                            visible=False,
+                        )
                     break
+                nx, ny, nw, nh = _px_to_norm(rect)
+                last_norm = (nx, ny, nw, nh)
                 if f_idx not in results_map:
-                    nx, ny, nw, nh = _px_to_norm(rect)
                     results_map[f_idx] = TrackedFrameBox(
                         frame_idx=f_idx,
                         video_time_s=round(f_idx / safe_fps, 4),
@@ -431,7 +455,7 @@ class OpenCvCsrtTrackingProvider:
         return [
             results_map[f_idx]
             for f_idx in sorted(results_map.keys())
-            if f_idx in keep_frames or f_idx in anchors
+            if f_idx in keep_frames or f_idx in anchors or not results_map[f_idx].visible
         ]
 
 

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from math import hypot
 from pathlib import Path
+from typing import Literal
 
+from pydantic import BaseModel
 from sqlmodel import Session, delete, select
 
 from pbs_lifeguarding.models import (
@@ -509,3 +512,58 @@ def batch_auto_track_video(
         )
         created.append(track)
     return created
+
+
+class TrackQcSummary(BaseModel):
+    """Exception-only QC summary for a track's keyframe trajectory."""
+
+    status: Literal["ok", "needs_review", "lost_lock"]
+    suspect_frames: list[int]
+    hidden_count: int
+    jump_count: int
+
+
+def analyze_track_qc(
+    keyframes: Sequence[TrackKeyframe],
+    *,
+    max_center_jump: float = 0.25,
+    max_area_ratio: float = 3.0,
+) -> TrackQcSummary:
+    """Flag hidden (lost-lock) frames and sudden position/size jumps for human QC."""
+    ordered = sorted(keyframes, key=lambda k: k.frame_idx)
+    hidden_frames: list[int] = []
+    jump_frames: list[int] = []
+    prev_vis: TrackKeyframe | None = None
+
+    for kf in ordered:
+        if not kf.visible:
+            hidden_frames.append(kf.frame_idx)
+            prev_vis = None
+            continue
+        if prev_vis is not None:
+            cx0 = prev_vis.x_norm + prev_vis.w_norm / 2.0
+            cy0 = prev_vis.y_norm + prev_vis.h_norm / 2.0
+            cx1 = kf.x_norm + kf.w_norm / 2.0
+            cy1 = kf.y_norm + kf.h_norm / 2.0
+            dist = hypot(cx1 - cx0, cy1 - cy0)
+            a0 = max(1e-6, prev_vis.w_norm * prev_vis.h_norm)
+            a1 = max(1e-6, kf.w_norm * kf.h_norm)
+            ratio = max(a0 / a1, a1 / a0)
+            if dist > max_center_jump or ratio > max_area_ratio:
+                jump_frames.append(kf.frame_idx)
+        prev_vis = kf
+
+    suspect = sorted({*hidden_frames, *jump_frames})
+    status: Literal["ok", "needs_review", "lost_lock"]
+    if hidden_frames:
+        status = "lost_lock"
+    elif jump_frames:
+        status = "needs_review"
+    else:
+        status = "ok"
+    return TrackQcSummary(
+        status=status,
+        suspect_frames=suspect,
+        hidden_count=len(hidden_frames),
+        jump_count=len(jump_frames),
+    )
