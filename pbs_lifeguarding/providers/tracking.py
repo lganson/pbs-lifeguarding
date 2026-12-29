@@ -4,6 +4,7 @@ import tempfile
 import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
+from importlib import import_module
 from importlib.util import find_spec
 from pathlib import Path
 from threading import Lock
@@ -445,7 +446,7 @@ def _mask_to_norm_box(
     if hasattr(arr, "shape") and hasattr(arr, "any"):
         if not arr.any():
             return (*last_box, False)
-        import numpy as np
+        np: Any = import_module("numpy")
 
         ys, xs = np.where(arr)
         x1, x2 = int(xs.min()), int(xs.max())
