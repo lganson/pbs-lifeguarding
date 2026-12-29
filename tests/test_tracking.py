@@ -1015,3 +1015,157 @@ def test_sam2_provider_tracks_with_mocked_predictor(
     assert abs(by_f[1].x_norm - 0.1) < 0.02
     assert abs(by_f[1].y_norm - 0.2) < 0.02
     clear_sam2_cache()
+
+
+def test_opencv_csrt_emits_hidden_keyframe_on_lost_lock(
+    synthetic_mp4: Path,
+    monkeypatch: object,
+) -> None:
+    """OpenCvCsrtTrackingProvider emits a visible=False keyframe when update() fails."""
+    import sys
+    import types
+
+    from pbs_lifeguarding.providers.tracking import OpenCvCsrtTrackingProvider
+
+    class _FakeLostTracker:
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def init(self, _frame: object, _box: tuple[int, int, int, int]) -> bool:
+            return True
+
+        def update(self, _frame: object) -> tuple[bool, tuple[float, float, float, float]]:
+            self._calls += 1
+            if self._calls <= 2:
+                return True, (40.0 + self._calls * 2.0, 40.0, 50.0, 50.0)
+            return False, (0.0, 0.0, 0.0, 0.0)
+
+    fake_cv2 = types.ModuleType("cv2")
+    fake_cv2.TrackerCSRT_create = _FakeLostTracker  # type: ignore[attr-defined]
+    fake_cv2.COLOR_RGB2BGR = 4  # type: ignore[attr-defined]
+    fake_cv2.cvtColor = lambda img, _code: img  # type: ignore[attr-defined]
+
+    class _FakeArray:
+        shape = (240, 320, 3)
+
+    class _FakeFrame:
+        def to_ndarray(self, format: str = "rgb24") -> _FakeArray:
+            _ = format
+            return _FakeArray()
+
+    class _FakeContainer:
+        def __enter__(self) -> _FakeContainer:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def decode(self, video: int = 0) -> list[_FakeFrame]:
+            _ = video
+            return [_FakeFrame() for _ in range(10)]
+
+    mp = monkeypatch  # type: ignore[assignment]
+    mp.setitem(sys.modules, "cv2", fake_cv2)
+    mp.setattr("av.open", lambda *_a, **_kw: _FakeContainer())
+
+    provider = OpenCvCsrtTrackingProvider()
+    out = provider.track_bidirectional(
+        synthetic_mp4,
+        fps=30.0,
+        start_frame=0,
+        end_frame=9,
+        anchor_frame=0,
+        anchor_box=(0.12, 0.16, 0.16, 0.21),
+        sample_fps=5.0,
+    )
+    hidden = [b for b in out if not b.visible]
+    assert len(hidden) == 1
+    assert hidden[0].frame_idx == 3
+
+
+def test_analyze_track_qc_detects_ok_jump_and_lost_lock() -> None:
+    """analyze_track_qc classifies smooth, jumping, and hidden-frame tracks."""
+    from pbs_lifeguarding.models import TrackKeyframe
+    from pbs_lifeguarding.services.tracking import analyze_track_qc
+
+    smooth = [
+        TrackKeyframe(
+            track_id=1,
+            frame_idx=i * 3,
+            video_time_s=i * 0.1,
+            x_norm=0.1 + i * 0.01,
+            y_norm=0.2,
+            w_norm=0.15,
+            h_norm=0.20,
+            visible=True,
+        )
+        for i in range(5)
+    ]
+    res_ok = analyze_track_qc(smooth)
+    assert res_ok.status == "ok"
+    assert res_ok.suspect_frames == []
+    assert res_ok.hidden_count == 0
+    assert res_ok.jump_count == 0
+
+    jumping = list(smooth)
+    jumping[3] = TrackKeyframe(
+        track_id=1,
+        frame_idx=9,
+        video_time_s=0.3,
+        x_norm=0.65,
+        y_norm=0.60,
+        w_norm=0.15,
+        h_norm=0.20,
+        visible=True,
+    )
+    res_jump = analyze_track_qc(jumping)
+    assert res_jump.status == "needs_review"
+    assert 9 in res_jump.suspect_frames
+    assert res_jump.jump_count >= 1
+
+    lost = list(smooth)
+    lost[4] = TrackKeyframe(
+        track_id=1,
+        frame_idx=12,
+        video_time_s=0.4,
+        x_norm=0.14,
+        y_norm=0.2,
+        w_norm=0.15,
+        h_norm=0.20,
+        visible=False,
+    )
+    res_lost = analyze_track_qc(lost)
+    assert res_lost.status == "lost_lock"
+    assert 12 in res_lost.suspect_frames
+    assert res_lost.hidden_count == 1
+
+
+def test_get_track_qc_endpoint(
+    api_client: TestClient,
+    synthetic_mp4: Path,
+) -> None:
+    """GET /api/tracks/{id}/qc returns QC summary and 404 on missing track."""
+    assert api_client.get("/api/tracks/99999/qc").status_code == 404
+
+    with synthetic_mp4.open("rb") as fh:
+        vid_id = api_client.post(
+            "/api/videos/upload", files={"file": ("qc.mp4", fh, "video/mp4")}
+        ).json()["id"]
+
+    gen = api_client.post(f"/api/videos/{vid_id}/tracks/generate", json={"full_video": True})
+    assert gen.status_code == 201
+    track_id = gen.json()["track"]["id"]
+
+    qc_ok = api_client.get(f"/api/tracks/{track_id}/qc")
+    assert qc_ok.status_code == 200
+    assert qc_ok.json()["status"] == "ok"
+
+    api_client.put(
+        f"/api/tracks/{track_id}/keyframes/5",
+        json={"x_norm": 0.2, "y_norm": 0.2, "w_norm": 0.1, "h_norm": 0.1, "visible": False},
+    )
+    qc_lost = api_client.get(f"/api/tracks/{track_id}/qc")
+    assert qc_lost.status_code == 200
+    assert qc_lost.json()["status"] == "lost_lock"
+    assert 5 in qc_lost.json()["suspect_frames"]
+    assert qc_lost.json()["hidden_count"] == 1
