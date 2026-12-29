@@ -581,3 +581,178 @@ def test_static_asset_url_appends_mtime_version() -> None:
     assert annot_url.split("?v=", 1)[1].isdigit()
 
     assert static_asset_url("does_not_exist.js") == "/static/does_not_exist.js"
+
+
+def test_florence2_caches_model_and_processor(
+    synthetic_mp4: Path,
+    monkeypatch: object,
+) -> None:
+    """Florence2GroundingProvider loads weights once per (model_id, device) until cleared."""
+    import sys
+    import types
+
+    from pbs_lifeguarding.providers.grounding import (
+        Florence2GroundingProvider,
+        clear_florence2_cache,
+    )
+
+    counts = {"processor": 0, "model": 0}
+
+    class _FakeImg:
+        size = (320, 240)
+
+    class _FakeFrame:
+        def to_image(self) -> _FakeImg:
+            return _FakeImg()
+
+    class _FakeContainer:
+        def __enter__(self) -> _FakeContainer:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def decode(self, video: int = 0) -> list[_FakeFrame]:
+            _ = video
+            return [_FakeFrame()]
+
+    class _FakeInputs(dict):  # type: ignore[type-arg]
+        def to(self, _device: str) -> _FakeInputs:
+            return self
+
+    class _FakeProcessor:
+        @classmethod
+        def from_pretrained(cls, _model_id: str, **_kwargs: object) -> _FakeProcessor:
+            counts["processor"] += 1
+            return cls()
+
+        def __call__(self, **_kwargs: object) -> _FakeInputs:
+            return _FakeInputs(input_ids=[1], pixel_values=[2])
+
+        def batch_decode(self, _ids: object, **_kwargs: object) -> list[str]:
+            return ["decoded"]
+
+        def post_process_generation(
+            self, _text: str, *, task: str, image_size: tuple[int, int]
+        ) -> dict[str, dict[str, list[list[float]]]]:
+            _ = image_size
+            return {task: {"bboxes": [[32.0, 24.0, 160.0, 120.0]]}}
+
+    class _FakeModel:
+        @classmethod
+        def from_pretrained(cls, _model_id: str, **_kwargs: object) -> _FakeModel:
+            counts["model"] += 1
+            return cls()
+
+        def to(self, _device: str) -> _FakeModel:
+            return self
+
+        def generate(self, **_kwargs: object) -> list[int]:
+            return [1, 2, 3]
+
+    class _FakeNoGrad:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)  # type: ignore[attr-defined]
+    fake_torch.inference_mode = _FakeNoGrad  # type: ignore[attr-defined]
+
+    fake_transformers = types.ModuleType("transformers")
+    fake_transformers.AutoProcessor = _FakeProcessor  # type: ignore[attr-defined]
+    fake_transformers.AutoModelForCausalLM = _FakeModel  # type: ignore[attr-defined]
+
+    mp = monkeypatch  # type: ignore[assignment]
+    mp.setitem(sys.modules, "torch", fake_torch)
+    mp.setitem(sys.modules, "transformers", fake_transformers)
+    mp.setattr("av.open", lambda *_a, **_kw: _FakeContainer())
+
+    clear_florence2_cache()
+    provider = Florence2GroundingProvider(model_id="microsoft/Florence-2-base")
+    b1 = provider.propose_box(synthetic_mp4, frame_idx=0, text_prompt="swimmer")
+    b2 = provider.propose_box(synthetic_mp4, frame_idx=0, text_prompt="lifeguard")
+    assert counts["processor"] == 1
+    assert counts["model"] == 1
+    assert abs(b1.x_norm - 0.1) < 1e-4
+    assert abs(b2.w_norm - 0.4) < 1e-4
+
+    clear_florence2_cache()
+    provider.propose_box(synthetic_mp4, frame_idx=0, text_prompt="swimmer")
+    assert counts["processor"] == 2
+    assert counts["model"] == 2
+    clear_florence2_cache()
+
+
+def test_batch_auto_track_tracks_only_untracked_events(
+    api_client: TestClient,
+    synthetic_mp4: Path,
+) -> None:
+    """POST /api/videos/{id}/tracks/auto-batch tracks only untracked events on the video."""
+    with synthetic_mp4.open("rb") as fh:
+        vid_id = api_client.post(
+            "/api/videos/upload", files={"file": ("batch.mp4", fh, "video/mp4")}
+        ).json()["id"]
+
+    engine = api_client.app.state.engine  # type: ignore[attr-defined]
+    with Session(engine) as db:
+        ev1 = CanonicalEvent(
+            video_id=vid_id,
+            canonical_label="Event one",
+            start_time_s=0.1,
+            end_time_s=0.3,
+            expert_count=1,
+            total_experts=1,
+            agreement_score=1.0,
+        )
+        ev2 = CanonicalEvent(
+            video_id=vid_id,
+            canonical_label="Event two",
+            start_time_s=0.4,
+            end_time_s=0.6,
+            expert_count=1,
+            total_experts=1,
+            agreement_score=1.0,
+        )
+        db.add(ev1)
+        db.add(ev2)
+        db.commit()
+        db.refresh(ev1)
+        db.refresh(ev2)
+        ev1_id, ev2_id = ev1.id, ev2.id
+
+    # Manually track event #1 first
+    gen1 = api_client.post(
+        f"/api/videos/{vid_id}/tracks/generate",
+        json={"event_id": ev1_id, "full_video": False},
+    )
+    assert gen1.status_code == 201
+    ev1_track_id = gen1.json()["track"]["id"]
+
+    # Missing video -> 404
+    assert api_client.post("/api/videos/99999/tracks/auto-batch", json={}).status_code == 404
+
+    # Batch auto-track should track only event #2
+    resp = api_client.post(
+        f"/api/videos/{vid_id}/tracks/auto-batch",
+        json={"lead_in_s": 0.1, "lead_out_s": 0.1},
+    )
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["created_count"] == 1
+    assert len(body["tracks"]) == 1
+    ev2_track_id = body["tracks"][0]["id"]
+
+    with Session(engine) as db:
+        refreshed1 = db.get(CanonicalEvent, ev1_id)
+        refreshed2 = db.get(CanonicalEvent, ev2_id)
+        assert refreshed1 is not None and refreshed1.track_id == ev1_track_id
+        assert refreshed2 is not None and refreshed2.track_id == ev2_track_id
+
+    # Second call should be a no-op
+    resp2 = api_client.post(f"/api/videos/{vid_id}/tracks/auto-batch", json={})
+    assert resp2.status_code == 201
+    assert resp2.json()["created_count"] == 0
+    assert resp2.json()["tracks"] == []

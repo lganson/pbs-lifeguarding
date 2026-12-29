@@ -46,6 +46,14 @@ class HeuristicGroundingProvider:
         return GroundingBox(x_norm=0.42, y_norm=0.42, w_norm=0.14, h_norm=0.20, confidence=0.5)
 
 
+_FLORENCE2_CACHE: dict[tuple[str, str], tuple[Any, Any]] = {}
+
+
+def clear_florence2_cache() -> None:
+    """Clear cached Florence-2 processors and models from memory."""
+    _FLORENCE2_CACHE.clear()
+
+
 class Florence2GroundingProvider:
     """Local Florence-2 phrase grounding backend (lightweight ~1GB VRAM)."""
 
@@ -78,10 +86,16 @@ class Florence2GroundingProvider:
                 raise ValueError(f"Frame {frame_idx} not found in {video_path}")
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        processor_cls: Any = AutoProcessor
-        model_cls: Any = AutoModelForCausalLM
-        processor = processor_cls.from_pretrained(self.model_id, trust_remote_code=True)
-        model = model_cls.from_pretrained(self.model_id, trust_remote_code=True).to(device)
+        cache_key = (self.model_id, device)
+        cached = _FLORENCE2_CACHE.get(cache_key)
+        if cached is not None:
+            processor, model = cached
+        else:
+            processor_cls: Any = AutoProcessor
+            model_cls: Any = AutoModelForCausalLM
+            processor = processor_cls.from_pretrained(self.model_id, trust_remote_code=True)
+            model = model_cls.from_pretrained(self.model_id, trust_remote_code=True).to(device)
+            _FLORENCE2_CACHE[cache_key] = (processor, model)
         task_prompt = "<CAPTION_TO_PHRASE_GROUNDING>"
         inputs = processor(
             text=f"{task_prompt}{text_prompt}",
