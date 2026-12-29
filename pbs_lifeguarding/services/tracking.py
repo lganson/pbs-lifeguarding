@@ -421,3 +421,48 @@ def delete_track_keyframe(db: Session, *, track_id: int, frame_idx: int) -> None
         )
     db.delete(existing)
     db.commit()
+
+
+def batch_auto_track_video(
+    db: Session,
+    *,
+    video_id: int,
+    grounding_provider: GroundingProvider,
+    tracking_provider: TrackingProvider,
+    lead_in_s: float = 5.0,
+    lead_out_s: float = 5.0,
+    sample_fps: float = 10.0,
+) -> list[Track]:
+    """Auto-track every untracked CanonicalEvent on a video over its event window."""
+    video = db.get(Video, video_id)
+    if video is None:
+        raise VideoTrackMissingError(f"Video {video_id} not found")
+
+    untracked_events = list(
+        db.exec(
+            select(CanonicalEvent)
+            .where(
+                CanonicalEvent.video_id == video_id,
+                CanonicalEvent.track_id == None,  # noqa: E711
+                CanonicalEvent.is_locked == False,  # noqa: E712
+            )
+            .order_by(CanonicalEvent.start_time_s)  # type: ignore[arg-type]
+        ).all()
+    )
+    created: list[Track] = []
+    for ev in untracked_events:
+        if ev.id is None:
+            continue
+        track, _ = create_track_for_event(
+            db,
+            video_id=video_id,
+            grounding_provider=grounding_provider,
+            tracking_provider=tracking_provider,
+            event_id=ev.id,
+            full_video=False,
+            lead_in_s=lead_in_s,
+            lead_out_s=lead_out_s,
+            sample_fps=sample_fps,
+        )
+        created.append(track)
+    return created

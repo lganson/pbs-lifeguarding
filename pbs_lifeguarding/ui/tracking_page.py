@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from nicegui import ui
+from nicegui import run, ui
 from sqlmodel import Session, select
 
 from pbs_lifeguarding.config import AppSettings
@@ -29,6 +29,7 @@ from pbs_lifeguarding.services.export import (
 from pbs_lifeguarding.services.tracking import (
     TrackKeyframeNotFoundError,
     TrackLockedError,
+    batch_auto_track_video,
     create_track_for_event,
     delete_track,
     delete_track_keyframe,
@@ -381,6 +382,48 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                     except Exception as exc:
                         ui.notify(f"Track generation failed: {exc}", type="negative")
 
+                async def _auto_track_all() -> None:
+                    vid = state["video_id"]
+                    if vid is None:
+                        return
+                    try:
+                        ui.notify("Auto-tracking untracked events...", type="info")
+                        grounding = get_grounding_provider(settings)
+                        tracking = get_tracking_provider(
+                            settings, override=str(state["tracker_choice"])
+                        )
+                        lead_in = float(state["lead_in_s"])
+                        lead_out = float(state["lead_out_s"])
+                        sample_fps = get_preset_sample_fps(settings)
+
+                        def _run_batch() -> list[Track]:
+                            with Session(engine) as db:  # type: ignore[arg-type]
+                                return batch_auto_track_video(
+                                    db,
+                                    video_id=int(vid),
+                                    grounding_provider=grounding,
+                                    tracking_provider=tracking,
+                                    lead_in_s=lead_in,
+                                    lead_out_s=lead_out,
+                                    sample_fps=sample_fps,
+                                )
+
+                        created = await run.io_bound(_run_batch)
+                        if not created:
+                            ui.notify("All events already have tracks.", type="positive")
+                            return
+                        state["active_track_id"] = created[0].id
+                        event_selector.refresh()
+                        timeline_strip.refresh()
+                        tracks_sidebar.refresh()
+                        _sync_js()
+                        ui.notify(
+                            f"Auto-tracked {len(created)} event(s).",
+                            type="positive",
+                        )
+                    except Exception as exc:
+                        ui.notify(f"Batch auto-track failed: {exc}", type="negative")
+
                 with ui.row().classes("items-center gap-2 flex-wrap"):
                     ui.button(
                         "Track Drawn Box",
@@ -390,6 +433,10 @@ def register_tracking_page(settings: AppSettings, engine: object) -> None:
                         "Generate Track",
                         on_click=lambda: _generate_track(use_seed=False),
                     ).props("unelevated color=dark").classes("pbs-mono text-xs")
+                    ui.button(
+                        "Auto-Track All Untracked",
+                        on_click=_auto_track_all,
+                    ).props("outline color=primary").classes("pbs-mono text-xs")
 
                 async def _export_json() -> None:
                     vid = state["video_id"]

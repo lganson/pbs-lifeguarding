@@ -21,6 +21,7 @@ from pbs_lifeguarding.services.tracking import (
     TrackLockedError,
     TrackNotFoundError,
     VideoTrackMissingError,
+    batch_auto_track_video,
     create_track_for_event,
     delete_track,
     delete_track_keyframe,
@@ -73,6 +74,17 @@ class TrackKeyframeUpsertRequest(BaseModel):
     w_norm: float = Field(gt=0.0, le=1.0)
     h_norm: float = Field(gt=0.0, le=1.0)
     visible: bool = True
+
+
+class BatchAutoTrackRequest(BaseModel):
+    lead_in_s: float = Field(default=5.0, ge=0.0)
+    lead_out_s: float = Field(default=5.0, ge=0.0)
+    provider: Literal["interpolated", "opencv-csrt", "sam2"] | None = None
+
+
+class BatchAutoTrackResponse(BaseModel):
+    created_count: int
+    tracks: list[Track]
 
 
 def _get_settings(request: Request) -> AppSettings:
@@ -139,6 +151,40 @@ def generate_track(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except EventTrackMismatchError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.post(
+    "/api/videos/{video_id}/tracks/auto-batch",
+    response_model=BatchAutoTrackResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def auto_batch_tracks(
+    video_id: int,
+    payload: BatchAutoTrackRequest,
+    request: Request,
+) -> BatchAutoTrackResponse:
+    """Auto-track all untracked CanonicalEvents on a video."""
+    settings = _get_settings(request)
+    grounding = _resolve_grounding(request)
+    tracking = _resolve_tracking(request, provider=payload.provider)
+    with Session(_get_engine(request)) as db:
+        try:
+            tracks = batch_auto_track_video(
+                db,
+                video_id=video_id,
+                grounding_provider=grounding,
+                tracking_provider=tracking,
+                lead_in_s=payload.lead_in_s,
+                lead_out_s=payload.lead_out_s,
+                sample_fps=get_preset_sample_fps(settings),
+            )
+            return BatchAutoTrackResponse(created_count=len(tracks), tracks=tracks)
+        except VideoTrackMissingError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+            ) from exc
 
 
 @router.get("/api/videos/{video_id}/tracks", response_model=list[Track])
