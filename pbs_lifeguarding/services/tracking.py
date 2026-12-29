@@ -95,6 +95,45 @@ def resolve_hybrid_seed(
     return "vlm_proposal", (box.x_norm, box.y_norm, box.w_norm, box.h_norm), anchor_frame
 
 
+def collect_event_click_points(
+    db: Session,
+    *,
+    video: Video,
+    event: CanonicalEvent | None,
+) -> list[TrackSeedPoint]:
+    """Return nearby expert ClickMarkers as positive TrackSeedPoint prompts."""
+    if video.id is None:
+        return []
+    sessions = list(db.exec(select(ExpertSession).where(ExpertSession.video_id == video.id)).all())
+    session_ids = [s.id for s in sessions if s.id is not None]
+    if not session_ids:
+        return []
+    all_clicks = list(
+        db.exec(
+            select(ClickMarker).where(ClickMarker.session_id.in_(session_ids))  # type: ignore[attr-defined]
+        ).all()
+    )
+    if event is not None:
+        clicks = [
+            c
+            for c in all_clicks
+            if (event.start_time_s - 2.0) <= c.video_time_s <= (event.end_time_s + 2.0)
+        ]
+    else:
+        clicks = all_clicks
+    max_frame = max(0, video.frame_count - 1)
+    fps = max(1.0, video.fps)
+    return [
+        TrackSeedPoint(
+            frame_idx=max(0, min(max_frame, int(round(c.video_time_s * fps)))),
+            x_norm=c.x_norm,
+            y_norm=c.y_norm,
+            label=1,
+        )
+        for c in clicks
+    ]
+
+
 def create_track_for_event(
     db: Session,
     *,
@@ -139,6 +178,9 @@ def create_track_for_event(
         start_frame = max(0, int(round(max(0.0, event.start_time_s - lead_in_s) * fps)))
         end_frame = min(max_frame, int(round((event.end_time_s + lead_out_s) * fps)))
 
+    click_points = (
+        collect_event_click_points(db, video=video, event=event) if manual_seed is None else []
+    )
     media_path = Path(video.processed_path or video.raw_path)
     frames = tracking_provider.track_bidirectional(
         media_path,
@@ -147,6 +189,7 @@ def create_track_for_event(
         end_frame=end_frame,
         anchor_frame=anchor_frame,
         anchor_box=anchor_box,
+        correction_points=click_points,
         sample_fps=sample_fps,
     )
 

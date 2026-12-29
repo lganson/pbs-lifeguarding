@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import tempfile
+import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
+from importlib import import_module
+from importlib.util import find_spec
 from pathlib import Path
-from typing import Protocol
+from threading import Lock
+from typing import Any, Protocol
 
 import av
 
@@ -60,6 +65,85 @@ _SAM2_PRESETS: dict[str, tuple[str, float]] = {
     "balanced": ("sam2.1_hiera_small", 12.0),
     "high-accuracy": ("sam2.1_hiera_large", 30.0),
 }
+
+SAM2_CHECKPOINTS: dict[str, dict[str, str]] = {
+    "light": {
+        "model_name": "sam2.1_hiera_tiny",
+        "filename": "sam2.1_hiera_tiny.pt",
+        "config": "configs/sam2.1/sam2.1_hiera_t.yaml",
+        "url": "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt",
+    },
+    "balanced": {
+        "model_name": "sam2.1_hiera_small",
+        "filename": "sam2.1_hiera_small.pt",
+        "config": "configs/sam2.1/sam2.1_hiera_s.yaml",
+        "url": "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_small.pt",
+    },
+    "high-accuracy": {
+        "model_name": "sam2.1_hiera_large",
+        "filename": "sam2.1_hiera_large.pt",
+        "config": "configs/sam2.1/sam2.1_hiera_l.yaml",
+        "url": "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_large.pt",
+    },
+}
+
+_SAM2_PREDICTOR_CACHE: dict[tuple[str, str, str], Any] = {}
+_SAM2_CACHE_LOCK = Lock()
+
+
+def clear_sam2_cache() -> None:
+    """Clear cached SAM 2.1 video predictors from memory."""
+    with _SAM2_CACHE_LOCK:
+        _SAM2_PREDICTOR_CACHE.clear()
+
+
+def get_sam2_status(settings: AppSettings) -> dict[str, Any]:
+    """Return local SAM 2.1 installation, CUDA, and checkpoint availability status."""
+    preset = (
+        settings.hardware_preset if settings.hardware_preset in SAM2_CHECKPOINTS else "balanced"
+    )
+    meta = SAM2_CHECKPOINTS[preset]
+    sam2_installed = find_spec("sam2") is not None
+    cuda_available = False
+    if find_spec("torch") is not None:
+        try:
+            import torch
+
+            cuda_available = bool(torch.cuda.is_available())
+        except Exception:
+            cuda_available = False
+    ckpt_str = settings.sam2_checkpoint or ""
+    ckpt_exists = bool(ckpt_str) and Path(ckpt_str).is_file()
+    return {
+        "model_name": meta["model_name"],
+        "sam2_installed": sam2_installed,
+        "cuda_available": cuda_available,
+        "checkpoint_exists": ckpt_exists,
+        "checkpoint_path": ckpt_str or None,
+        "checkpoint_url": meta["url"],
+    }
+
+
+def download_sam2_checkpoint(preset: str, dest_dir: Path) -> Path:
+    """Download the official SAM 2.1 checkpoint for preset atomically into dest_dir."""
+    key = preset if preset in SAM2_CHECKPOINTS else "balanced"
+    meta = SAM2_CHECKPOINTS[key]
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    target = dest_dir / meta["filename"]
+    part = dest_dir / f"{meta['filename']}.part"
+    try:
+        with urllib.request.urlopen(meta["url"], timeout=120) as resp, part.open("wb") as fh:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                fh.write(chunk)
+        part.replace(target)
+    except Exception:
+        if part.exists():
+            part.unlink()
+        raise
+    return target
 
 
 def get_preset_sample_fps(settings: AppSettings) -> float:
@@ -351,11 +435,51 @@ class OpenCvCsrtTrackingProvider:
         ]
 
 
+def _mask_to_norm_box(
+    mask_obj: Any,
+    width: int,
+    height: int,
+    last_box: tuple[float, float, float, float],
+) -> tuple[float, float, float, float, bool]:
+    """Convert a SAM 2.1 mask tensor/array/list into a normalized (x, y, w, h, visible) box."""
+    arr = mask_obj.squeeze().cpu().numpy() if hasattr(mask_obj, "cpu") else mask_obj
+    if hasattr(arr, "shape") and hasattr(arr, "any"):
+        if not arr.any():
+            return (*last_box, False)
+        np: Any = import_module("numpy")
+
+        ys, xs = np.where(arr)
+        x1, x2 = int(xs.min()), int(xs.max())
+        y1, y2 = int(ys.min()), int(ys.max())
+    else:
+        xs_list: list[int] = []
+        ys_list: list[int] = []
+        for y, row in enumerate(arr):
+            for x, val in enumerate(row):
+                if val:
+                    xs_list.append(x)
+                    ys_list.append(y)
+        if not xs_list:
+            return (*last_box, False)
+        x1, x2 = min(xs_list), max(xs_list)
+        y1, y2 = min(ys_list), max(ys_list)
+    nx, ny, nw, nh = _clamp_box(
+        x1 / max(1, width),
+        y1 / max(1, height),
+        (x2 - x1 + 1) / max(1, width),
+        (y2 - y1 + 1) / max(1, height),
+    )
+    return nx, ny, nw, nh, True
+
+
 class Sam2TrackingProvider:
     """Bi-directional SAM 2.1 video predictor backend."""
 
     def __init__(self, preset: str = "balanced", checkpoint_path: str | None = None) -> None:
-        self.model_name = _SAM2_PRESETS.get(preset, ("sam2.1_hiera_small", 12.0))[0]
+        key = preset if preset in SAM2_CHECKPOINTS else "balanced"
+        self.preset = key
+        self.config_name = SAM2_CHECKPOINTS[key]["config"]
+        self.model_name = _SAM2_PRESETS[key][0]
         self.checkpoint_path = checkpoint_path
 
     def track_bidirectional(
@@ -372,6 +496,7 @@ class Sam2TrackingProvider:
         sample_fps: float = 10.0,
     ) -> list[TrackedFrameBox]:
         try:
+            import torch
             from sam2.build_sam import build_sam2_video_predictor
         except ImportError as exc:
             raise RuntimeError(
@@ -384,22 +509,168 @@ class Sam2TrackingProvider:
                 f"for {self.model_name}."
             )
 
-        _ = (
-            build_sam2_video_predictor,
-            video_path,
-            fps,
+        safe_fps = max(1.0, fps)
+        stride = max(1, int(round(safe_fps / max(1.0, sample_fps))))
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        cache_key = (self.config_name, str(self.checkpoint_path), device)
+        with _SAM2_CACHE_LOCK:
+            predictor = _SAM2_PREDICTOR_CACHE.get(cache_key)
+            if predictor is None:
+                predictor = build_sam2_video_predictor(
+                    self.config_name,
+                    str(self.checkpoint_path),
+                    device=device,
+                )
+                _SAM2_PREDICTOR_CACHE[cache_key] = predictor
+
+        ax, ay, aw, ah = _clamp_box(*anchor_box)
+        width, height = 1, 1
+        with tempfile.TemporaryDirectory(prefix="pbs_sam2_") as tmp_dir:
+            frame_dir = Path(tmp_dir)
+            extracted = 0
+            with av.open(str(video_path)) as container:
+                for idx, frame in enumerate(container.decode(video=0)):
+                    if idx < start_frame:
+                        continue
+                    if idx > end_frame:
+                        break
+                    img = frame.to_image()
+                    width, height = img.size
+                    local_idx = idx - start_frame
+                    img.save(frame_dir / f"{local_idx:06d}.jpg", format="JPEG")
+                    extracted += 1
+
+            if extracted == 0:
+                return InterpolatedTrackingProvider(model_name=self.model_name).track_bidirectional(
+                    video_path,
+                    fps=safe_fps,
+                    start_frame=start_frame,
+                    end_frame=end_frame,
+                    anchor_frame=anchor_frame,
+                    anchor_box=anchor_box,
+                    correction_points=correction_points,
+                    pinned_keyframes=pinned_keyframes,
+                    sample_fps=sample_fps,
+                )
+
+            def _box_xyxy(box: tuple[float, float, float, float]) -> list[float]:
+                bx, by, bw, bh = box
+                return [
+                    bx * width,
+                    by * height,
+                    (bx + bw) * width,
+                    (by + bh) * height,
+                ]
+
+            pts_by_frame: dict[int, list[TrackSeedPoint]] = {}
+            for pt in correction_points:
+                if start_frame <= pt.frame_idx <= end_frame:
+                    pts_by_frame.setdefault(pt.frame_idx, []).append(pt)
+
+            last_box = (ax, ay, aw, ah)
+            results_map: dict[int, TrackedFrameBox] = {}
+            with torch.inference_mode():
+                state = predictor.init_state(video_path=str(frame_dir))
+                local_anchor = max(0, min(extracted - 1, anchor_frame - start_frame))
+                anchor_pts = pts_by_frame.pop(anchor_frame, [])
+                if anchor_pts:
+                    predictor.add_new_points_or_box(
+                        inference_state=state,
+                        frame_idx=local_anchor,
+                        obj_id=1,
+                        points=[[p.x_norm * width, p.y_norm * height] for p in anchor_pts],
+                        labels=[p.label for p in anchor_pts],
+                        box=_box_xyxy((ax, ay, aw, ah)),
+                    )
+                else:
+                    predictor.add_new_points_or_box(
+                        inference_state=state,
+                        frame_idx=local_anchor,
+                        obj_id=1,
+                        box=_box_xyxy((ax, ay, aw, ah)),
+                    )
+
+                for kf in pinned_keyframes:
+                    if start_frame <= kf.frame_idx <= end_frame and kf.frame_idx != anchor_frame:
+                        local_kf = kf.frame_idx - start_frame
+                        if kf.visible:
+                            predictor.add_new_points_or_box(
+                                inference_state=state,
+                                frame_idx=local_kf,
+                                obj_id=1,
+                                box=_box_xyxy((kf.x_norm, kf.y_norm, kf.w_norm, kf.h_norm)),
+                            )
+                for f_idx, pts in pts_by_frame.items():
+                    local_pt = f_idx - start_frame
+                    predictor.add_new_points_or_box(
+                        inference_state=state,
+                        frame_idx=local_pt,
+                        obj_id=1,
+                        points=[[p.x_norm * width, p.y_norm * height] for p in pts],
+                        labels=[p.label for p in pts],
+                    )
+
+                for out_idx, _obj_ids, mask_logits in predictor.propagate_in_video(
+                    state, start_frame_idx=local_anchor, reverse=False
+                ):
+                    abs_idx = start_frame + int(out_idx)
+                    if mask_logits:
+                        nx, ny, nw, nh, vis = _mask_to_norm_box(
+                            mask_logits[0] > 0.0, width, height, last_box
+                        )
+                        if vis:
+                            last_box = (nx, ny, nw, nh)
+                        results_map[abs_idx] = TrackedFrameBox(
+                            frame_idx=abs_idx,
+                            video_time_s=round(abs_idx / safe_fps, 4),
+                            x_norm=nx,
+                            y_norm=ny,
+                            w_norm=nw,
+                            h_norm=nh,
+                            visible=vis,
+                        )
+
+                if local_anchor > 0:
+                    last_box = (ax, ay, aw, ah)
+                    for out_idx, _obj_ids, mask_logits in predictor.propagate_in_video(
+                        state, start_frame_idx=local_anchor, reverse=True
+                    ):
+                        abs_idx = start_frame + int(out_idx)
+                        if abs_idx in results_map:
+                            continue
+                        if mask_logits:
+                            nx, ny, nw, nh, vis = _mask_to_norm_box(
+                                mask_logits[0] > 0.0, width, height, last_box
+                            )
+                            if vis:
+                                last_box = (nx, ny, nw, nh)
+                            results_map[abs_idx] = TrackedFrameBox(
+                                frame_idx=abs_idx,
+                                video_time_s=round(abs_idx / safe_fps, 4),
+                                x_norm=nx,
+                                y_norm=ny,
+                                w_norm=nw,
+                                h_norm=nh,
+                                visible=vis,
+                            )
+
+        for kf in pinned_keyframes:
+            if start_frame <= kf.frame_idx <= end_frame:
+                results_map[kf.frame_idx] = kf
+
+        keep_frames = {
             start_frame,
             end_frame,
             anchor_frame,
-            anchor_box,
-            correction_points,
-            pinned_keyframes,
-            sample_fps,
-        )
-        raise RuntimeError(
-            f"SAM 2.1 checkpoint loaded path configured ({self.checkpoint_path}), "
-            f"but frame-directory export for {self.model_name} requires an active CUDA GPU."
-        )
+            *(kf.frame_idx for kf in pinned_keyframes),
+            *(pt.frame_idx for pt in correction_points),
+            *range(start_frame, end_frame + 1, stride),
+        }
+        return [
+            results_map[f_idx]
+            for f_idx in sorted(results_map.keys())
+            if f_idx in keep_frames or not results_map[f_idx].visible
+        ]
 
 
 def get_tracking_provider(

@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from nicegui import ui
+from nicegui import run, ui
 
 from pbs_lifeguarding.config import AppSettings, save_settings_to_env
+from pbs_lifeguarding.providers.tracking import download_sam2_checkpoint, get_sam2_status
 from pbs_lifeguarding.ui.shell import render_shell
 
 
@@ -123,13 +124,75 @@ def register_settings_page(settings: AppSettings, engine: object) -> None:
                         on_change=lambda e: draft.__setitem__("tracking_sample_fps", e.value),
                     ).classes("min-w-[240px] flex-1")
 
-                    ui.input(
+                    ckpt_input = ui.input(
                         label="SAM 2.1 Checkpoint Path",
                         value=draft["sam2_checkpoint"],
                         on_change=lambda e: draft.__setitem__(
                             "sam2_checkpoint", str(e.value or "")
                         ),
                     ).classes("min-w-[280px] flex-1")
+
+                @ui.refreshable
+                def sam2_status_panel() -> None:
+                    info = get_sam2_status(settings)
+                    with ui.row().classes("w-full items-center justify-between gap-3 flex-wrap"):
+                        with ui.row().classes("items-center gap-2 flex-wrap"):
+                            ui.label(f"SAM2 MODEL: {info['model_name']}").classes(
+                                "pbs-mono text-[11px] px-2 py-0.5 border border-zinc-300"
+                            )
+                            pkg_cls = (
+                                "border-emerald-300 bg-emerald-50 text-emerald-800"
+                                if info["sam2_installed"]
+                                else "border-amber-300 bg-amber-50 text-amber-800"
+                            )
+                            ui.label(
+                                "sam2 pkg: OK" if info["sam2_installed"] else "sam2 pkg: missing"
+                            ).classes(f"pbs-mono text-[11px] px-2 py-0.5 border {pkg_cls}")
+                            cuda_cls = (
+                                "border-emerald-300 bg-emerald-50 text-emerald-800"
+                                if info["cuda_available"]
+                                else "border-zinc-300 bg-zinc-50 text-zinc-700"
+                            )
+                            ui.label("CUDA: OK" if info["cuda_available"] else "CUDA: CPU").classes(
+                                f"pbs-mono text-[11px] px-2 py-0.5 border {cuda_cls}"
+                            )
+                            ckpt_cls = (
+                                "border-emerald-300 bg-emerald-50 text-emerald-800"
+                                if info["checkpoint_exists"]
+                                else "border-amber-300 bg-amber-50 text-amber-800"
+                            )
+                            ui.label(
+                                "Checkpoint: OK"
+                                if info["checkpoint_exists"]
+                                else "Checkpoint: missing"
+                            ).classes(f"pbs-mono text-[11px] px-2 py-0.5 border {ckpt_cls}")
+
+                        async def _download_ckpt() -> None:
+                            preset_val = draft["hardware_preset"]
+                            preset = str(preset_val or "balanced")
+                            dest = settings.data_dir / "models" / "sam2"
+                            try:
+                                ui.notify(
+                                    f"Downloading SAM 2.1 checkpoint ({preset})...", type="info"
+                                )
+                                path = await run.io_bound(download_sam2_checkpoint, preset, dest)
+                                draft["sam2_checkpoint"] = str(path)
+                                settings.hardware_preset = preset_val
+                                settings.sam2_checkpoint = str(path)
+                                ckpt_input.value = str(path)
+                                save_settings_to_env(settings)
+                                sam2_status_panel.refresh()
+                                ui.notify(
+                                    f"Downloaded {path.name} and saved .env.", type="positive"
+                                )
+                            except Exception as exc:
+                                ui.notify(f"Checkpoint download failed: {exc}", type="negative")
+
+                        ui.button("Download SAM 2.1 Checkpoint", on_click=_download_ckpt).props(
+                            "outline color=dark size=sm"
+                        ).classes("pbs-mono text-xs")
+
+                sam2_status_panel()
 
             def _apply_and_save() -> None:
                 settings.hardware_preset = draft["hardware_preset"]
@@ -147,6 +210,7 @@ def register_settings_page(settings: AppSettings, engine: object) -> None:
                 ckpt_clean = str(draft["sam2_checkpoint"]).strip()
                 settings.sam2_checkpoint = ckpt_clean or None
                 save_settings_to_env(settings)
+                sam2_status_panel.refresh()
                 ui.notify("Settings applied and saved to .env.", type="positive")
 
             with ui.row().classes("w-full justify-end gap-3"):

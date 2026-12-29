@@ -39,3 +39,54 @@ def test_save_settings_to_env_preserves_unrelated_keys_and_round_trips(tmp_path:
     assert "PBS_LLM_MODEL=qwen2.5:7b" in content
     assert "PBS_TRACKING_PROVIDER=opencv-csrt" in content
     assert "PBS_TRACKING_SAMPLE_FPS=8.0" in content
+
+
+def test_sam2_status_and_checkpoint_download(tmp_path: Path, monkeypatch: object) -> None:
+    """get_sam2_status reports expected keys and download_sam2_checkpoint writes atomically."""
+    import io
+
+    from pbs_lifeguarding.providers.tracking import (
+        SAM2_CHECKPOINTS,
+        download_sam2_checkpoint,
+        get_sam2_status,
+    )
+
+    settings = AppSettings(
+        data_dir=tmp_path / "data",
+        db_path=tmp_path / "data" / "test.db",
+        hardware_preset="light",
+        sam2_checkpoint=None,
+    )
+    status = get_sam2_status(settings)
+    assert set(status.keys()) == {
+        "model_name",
+        "sam2_installed",
+        "cuda_available",
+        "checkpoint_exists",
+        "checkpoint_path",
+        "checkpoint_url",
+    }
+    assert status["model_name"] == "sam2.1_hiera_tiny"
+    assert status["checkpoint_exists"] is False
+    assert status["checkpoint_url"] == SAM2_CHECKPOINTS["light"]["url"]
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    mp = monkeypatch  # type: ignore[assignment]
+    mp.setattr("urllib.request.urlopen", lambda *_a, **_kw: _FakeResp(b"fake-sam2-weights"))
+
+    out_path = download_sam2_checkpoint("light", tmp_path / "models")
+    assert out_path.is_file()
+    assert out_path.name == "sam2.1_hiera_tiny.pt"
+    assert out_path.read_bytes() == b"fake-sam2-weights"
+    assert not list((tmp_path / "models").glob("*.part"))
+
+    settings.sam2_checkpoint = str(out_path)
+    status2 = get_sam2_status(settings)
+    assert status2["checkpoint_exists"] is True
+    assert status2["checkpoint_path"] == str(out_path)
