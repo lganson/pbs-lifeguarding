@@ -85,6 +85,7 @@ Always align code, API routes, and SQLModel/SQLite tables with these canonical n
 | :--- | :--- |
 | `AGENTS.md` | Agent guardrails, TDD workflow, UI visual verification loop, and living directory map. |
 | `README.md` | Project overview, architecture summary, and local setup instructions. |
+| `SETUP_AND_MIGRATION.md` | Complete fresh-machine setup, local AI model setup, `.env` reference, and data migration guide. |
 | `.gitignore` | Python, uv, SQLite, local media `data/`, and temporary artifact exclusions. |
 | `pyproject.toml` | Python 3.12 project config, dependencies (`nicegui`, `sqlmodel`, `av`, `imageio-ffmpeg`), and `ruff`/`mypy`/`pytest` settings. |
 | `.github/workflows/ci.yml` | GitHub Actions CI pipeline running `ruff`, `mypy`, and `pytest`. |

@@ -16,8 +16,10 @@ uv run python -m pbs_lifeguarding
 
 Optional AI extras:
 ```powershell
-uv sync --python 3.12 --extra asr --extra vision
+uv sync --python 3.12 --extra asr --extra vision --extra tracking
 ```
+
+For full installation, local AI model setup (Ollama, Florence-2, SAM 2.1), `.env` configuration, and moving data/models to a new computer, see [SETUP_AND_MIGRATION.md](SETUP_AND_MIGRATION.md).
 
 ## Export & Unity Integration
 - Sidecar JSON (`.pbs.json` v1.0.0) and `.pbsv` ZIP bundles can be exported from `/tracking` or `/api/videos/{id}/export/json` and `/api/videos/{id}/export/bundle`.
