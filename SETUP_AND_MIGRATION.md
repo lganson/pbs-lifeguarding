@@ -169,3 +169,54 @@ When moving or setting up the companion Unity VR experiment project:
 1. Copy the C# reference scripts from `unity/PbsLifeguarding/` (`PbsAnnotationModels.cs`, `PbsTrackInterpolator.cs`, `PbsEyeTrackingQuery.cs`) into your Unity project's `Assets/Scripts/` folder.
 2. Export each finished video from `/tracking` using **Export `.pbsv` Bundle** (or **Export `.pbs.json`** + the CFR MP4 from `data/processed/`), and copy those assets into Unity (`StreamingAssets` or `Assets/`).
 3. See [unity/PbsLifeguarding/README.md](unity/PbsLifeguarding/README.md) for wiring `PbsTrackInterpolator` and `PbsEyeTrackingQuery` with `VideoPlayer`.
+
+---
+
+## 8. Working Remotely from a Low-Spec Laptop (Linux Mint)
+
+### Option A — Lightweight Local Mode on Linux Mint *(Offline Coding & CPU Video Processing)*
+Video ingest (`PyAV` / `FFmpeg`), SQLite, NiceGUI, and **OpenCV CSRT tracking** run smoothly on a CPU-only laptop. Skip `--extra vision` so you don't pull multi-GB PyTorch/Florence-2 weights:
+
+```bash
+git clone https://github.com/lganson/pbs-lifeguarding.git
+cd pbs-lifeguarding
+uv sync --python 3.12 --extra tracking
+# Optional: add --extra asr for local CPU Whisper (tiny/base)
+```
+
+Use a lightweight `.env` on the laptop:
+```env
+PBS_HARDWARE_PRESET=light
+PBS_ASR_PROVIDER=mock             # or faster-whisper for short clips on CPU
+PBS_CONSENSUS_PROVIDER=heuristic  # rule-based clustering, ~0 extra RAM
+PBS_GROUNDING_PROVIDER=heuristic  # draw seed boxes manually on /tracking
+PBS_TRACKING_PROVIDER=opencv-csrt # real CPU visual tracking
+PBS_TRACKING_SAMPLE_FPS=6.0
+```
+*(If you want a tiny local LLM on CPU, `ollama pull qwen2.5:1.5b` or `qwen2.5:3b` works in ~1.5–3 GB RAM.)*
+
+### Option B — Remote into Your Windows Desktop *(Tailscale + SSH Tunnel)*
+If your Windows desktop (NVIDIA GPU) stays powered on at home, you can keep `PBS` and `Ollama` bound to `127.0.0.1` (no extra firewall ports exposed) and tunnel them securely from Linux Mint.
+
+#### Windows Desktop Preparation Checklist *(Before You Leave)*
+1. **Install Tailscale** on both your Windows desktop and Linux Mint laptop (sign into the same account; note your desktop's `100.x.y.z` Tailscale IP).
+2. **Prevent Windows sleep:** In **Settings → System → Power & sleep**, set **When plugged in, put my device to sleep after → Never** (and disable hibernate if enabled).
+3. **Enable Windows OpenSSH Server** in an **Administrator PowerShell**:
+   ```powershell
+   Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
+   Start-Service sshd
+   Set-Service -Name sshd -StartupType Automatic
+   ```
+   *(If using SSH keys with a Windows Administrator account, place your public key in `C:\ProgramData\ssh\administrators_authorized_keys` instead of `~/.ssh/authorized_keys`.)*
+4. **Confirm services are running (or auto-start):** Ensure Ollama (`127.0.0.1:11434`) is running, and either leave `uv run --no-sync python -m pbs_lifeguarding` running or launch it over SSH when needed.
+5. **Pre-trip test from a phone hotspot:** Connect your Linux Mint laptop to a mobile hotspot (to test outside your home LAN) and run:
+   ```bash
+   ssh -L 8080:127.0.0.1:8080 -L 11434:127.0.0.1:11434 <windows-user>@<desktop-tailscale-ip>
+   ```
+   - **Full remote mode:** Open `http://127.0.0.1:8080` in Chrome/Edge on Mint (browser microphone capture works on `127.0.0.1`, while Florence-2, Whisper, SAM 2.1, and Ollama run on your desktop GPU).
+   - **Hybrid mode (local UI on Mint + remote Ollama):** Point `PBS_OLLAMA_BASE_URL=http://127.0.0.1:11434` in the laptop's `.env`.
+   - Verify both endpoints respond (`http://127.0.0.1:8080/api/health` and `http://127.0.0.1:11434/api/tags`).
+
+### Option C — OpenAI-Compatible API *(Non-IRB Test Videos Only)*
+For synthetic or public test clips (never real IRB/participant transcripts), set `PBS_CONSENSUS_PROVIDER=openai-compatible` along with `PBS_LLM_API_URL`, `PBS_LLM_API_KEY`, and `PBS_LLM_MODEL` in your gitignored `.env`.
+
